@@ -1,0 +1,11 @@
+[Unit]
+Description=Update Viska Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=VISKA_UPDATE_TRIGGER=timer
+ExecStart=/opt/viska-server/bin/viska-server-updater
+Nice=10

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=${VISKA_SERVER_ROOT:-}
+venv="$root/opt/viska-server/current"
+cuda_libs=
+for cuda_lib in "$venv"/lib/python*/site-packages/nvidia/*/lib; do
+    if [ -d "$cuda_lib" ]; then cuda_libs="${cuda_libs:+$cuda_libs:}$cuda_lib"; fi
+done
+if [ -n "$cuda_libs" ]; then export LD_LIBRARY_PATH="$cuda_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
+exec "$venv/bin/viska-server" "$@"

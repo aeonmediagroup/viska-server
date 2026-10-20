@@ -1,0 +1,41 @@
+[Unit]
+Description=Viska Server speech and proofreading
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=viska-server
+Group=viska-server
+Environment=HF_HOME=/var/lib/viska-server/hf
+Environment=CT2_CUDA_ALLOCATOR=cuda_malloc_async
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/viska-server/secrets.env
+ExecStart=/opt/viska-server/bin/viska-server serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+WatchdogSec=60
+TimeoutStartSec=600
+TimeoutStopSec=40
+OOMPolicy=kill
+StateDirectory=viska-server
+RuntimeDirectory=viska-server
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths=/var/lib/viska-server
+
+[Install]
+WantedBy=multi-user.target

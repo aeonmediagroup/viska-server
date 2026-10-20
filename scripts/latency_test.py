@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Send a WAV to a Viska Remote server the way the phone does and time it.
+"""Send a WAV to a Viska Server the way the phone does and time it.
 
   python scripts/latency_test.py sample.wav --url https://host.ts.net --token T [--proofread]
 
 Streams 100 ms PCM16 chunks paced in real time (--no-pace to send at once),
 prints raw/text and the latency from `end` to `result`, plus /health RTT.
-Needs: httpx, websockets (both installed with viska-remote). ffmpeg is used to
+Needs: httpx, websockets (both installed with viska-server). ffmpeg is used to
 convert non-16k/mono input.
 """
 
@@ -86,14 +86,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("wav")
     ap.add_argument("--url", default=os.environ.get("VISKA_URL", "http://127.0.0.1:8765"))
-    ap.add_argument("--token", default=os.environ.get("VISKA_REMOTE_TOKEN", ""))
+    ap.add_argument("--token", default=os.environ.get("VISKA_SERVER_TOKEN", ""))
     ap.add_argument("--proofread", action="store_true", help="request intuitive proofreading")
     ap.add_argument("--no-pace", action="store_true", help="send chunks without real-time pacing")
     ap.add_argument("--lang", default="sv")
     ap.add_argument("--repeat", type=int, default=1, help="run the dictation N times")
     args = ap.parse_args()
     if not args.token:
-        print("token missing (--token or VISKA_REMOTE_TOKEN)", file=sys.stderr)
+        print("token missing (--token or VISKA_SERVER_TOKEN)", file=sys.stderr)
         return 2
 
     pcm = load_pcm(args.wav)

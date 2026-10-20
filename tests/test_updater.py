@@ -1,0 +1,135 @@
+"""Signed updater integration tests; no network, systemd, venv, or GPU needed."""
+import base64
+import hashlib
+import json
+from datetime import datetime
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from viska_server import updater
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    monkeypatch.setenv('VISKA_SERVER_ROOT', str(tmp_path))
+    config = tmp_path / 'etc/viska-server/config.toml'
+    config.parent.mkdir(parents=True)
+    config.write_text('[memory]\nhome_model = "sample"\n[updates]\nmode = "auto"\nwindow = "03:00-05:00"\nmanifest_url = "https://example.test/manifest.json"\n')
+    release = tmp_path / 'opt/viska-server/releases/0.2.0'
+    release.mkdir(parents=True)
+    current = release.parent.parent / 'current'
+    current.symlink_to(release)
+    events = []
+    monkeypatch.setattr(updater, 'systemctl', lambda *args: events.append(('systemctl', args)))
+    monkeypatch.setattr(updater, 'run', lambda cmd, **kw: events.append(('run', cmd)))
+    def install(target, wheel, accel):
+        (target / 'bin').mkdir(parents=True)
+        (target / 'bin/viska-server').touch()
+        events.append(('install', accel))
+    monkeypatch.setattr(updater, 'install_wheel', install)
+    monkeypatch.setattr(updater, 'control', lambda cmd, **kw: events.append(('control', cmd)) or ({'ok': True} if cmd == 'drain' else {'models': {'sample': {'state': 'gpu'}}}))
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(updater, 'public_key', lambda: key.public_key())
+    wheel = b'fake wheel bytes'
+    manifest = {'product': 'viska-server', 'seq': 1, 'version': '0.3.0', 'min_python': '3.10',
+                'wheel': {'url': 'https://example.test/viska_server-0.3.0-py3-none-any.whl',
+                          'size': len(wheel), 'sha256': hashlib.sha256(wheel).hexdigest()}}
+    data = {'manifest': manifest, 'wheel': wheel, 'signature': None}
+    def fetch(request):
+        url = str(request.url)
+        if url.endswith('manifest.json'):
+            return httpx.Response(200, content=json.dumps(data['manifest']).encode())
+        if url.endswith('manifest.json.sig'):
+            raw = json.dumps(data['manifest']).encode()
+            return httpx.Response(200, content=data['signature'] or base64.b64encode(key.sign(raw)))
+        if url.endswith('.whl'):
+            return httpx.Response(200, content=data['wheel'])
+        if url.endswith('/health'):
+            return httpx.Response(200, json={'ready': True})
+        return httpx.Response(404)
+    client = httpx.Client(transport=httpx.MockTransport(fetch))
+    yield tmp_path, data, events, client, current, config
+    client.close()
+
+
+def test_good_signature_install_switch_prune(rig):
+    root, _data, events, client, current, config = rig
+    old = current.resolve()
+    ancient = old.parent / '0.1.0'
+    ancient.mkdir()
+    assert updater.update(client=client) == 0
+    assert current.resolve().name == '0.3.0'
+    assert old.exists() and not ancient.exists()
+    assert updater.load_state(root / 'var/lib/viska-server-updater/state.json')['seq'] == 1
+    assert ('control', 'drain') in events
+    assert ('systemctl', ('restart', 'viska-server')) in events
+    assert (config.parent / 'config.toml.bak-0.2.0').exists()
+
+
+@pytest.mark.parametrize('damage', ['signature', 'product', 'seq', 'sha', 'size'])
+def test_reject_invalid_release(rig, damage):
+    root, data, events, client, current, _ = rig
+    if damage == 'signature':
+        data['signature'] = base64.b64encode(b'0' * 64)
+    elif damage == 'product':
+        data['manifest']['product'] = 'not-viska'
+    elif damage == 'seq':
+        updater.save_state(root / 'var/lib/viska-server-updater/state.json', {'seq': 2, 'bad_versions': []})
+        assert updater.update(client=client) == 0
+        assert current.resolve().name == '0.2.0'
+        return
+    elif damage == 'sha':
+        data['wheel'] = b'changed wheel of same length'[:len(data['wheel'])].ljust(len(data['wheel']), b'x')
+    else:
+        data['wheel'] += b'0'
+    with pytest.raises((ValueError, Exception)):
+        updater.update(client=client)
+    assert current.resolve().name == '0.2.0'
+    assert not any(event[0] == 'install' for event in events)
+
+
+def test_drain_refused_resumes_without_switch(rig, monkeypatch):
+    _, _, events, client, current, _ = rig
+    monkeypatch.setattr(updater, 'control', lambda cmd, **kw: events.append(('control', cmd)) or {'ok': False})
+    assert updater.update(client=client) == 0
+    assert current.resolve().name == '0.2.0'
+    assert ('control', 'resume') in events
+
+
+def test_health_failure_rolls_back_and_marks_bad(rig, monkeypatch):
+    root, _, events, client, current, config = rig
+    monkeypatch.setattr(updater, 'healthy', lambda *args: False)
+    with pytest.raises(RuntimeError, match='Health gate'):
+        updater.update(client=client)
+    assert current.resolve().name == '0.2.0'
+    assert updater.load_state(root / 'var/lib/viska-server-updater/state.json')['bad_versions'] == ['0.3.0']
+    assert sum(1 for event in events if event == ('systemctl', ('restart', 'viska-server'))) == 2
+    assert config.read_text() == (config.parent / 'config.toml.bak-0.2.0').read_text()
+
+
+def test_notify_mode(rig, monkeypatch):
+    _, _, events, client, current, config = rig
+    monkeypatch.setenv('VISKA_UPDATE_TRIGGER', 'timer')
+    config.write_text(config.read_text().replace('mode = "auto"', 'mode = "notify"'))
+    assert updater.update(client=client) == 0
+    assert current.resolve().name == '0.2.0'
+    assert not events
+    assert updater.update(check=True, client=client) == 10
+
+
+def test_window_manual_override_and_force(rig, monkeypatch):
+    _, _, events, client, current, _ = rig
+    monkeypatch.setenv('VISKA_UPDATE_TRIGGER', 'timer')
+    outside = datetime(2026, 10, 20, 12, 0)
+    assert updater.update(client=client, now=outside) == 0
+    assert current.resolve().name == '0.2.0'
+    assert not events
+    assert updater.update(client=client, now=outside, force_window=True) == 0
+    assert current.resolve().name == '0.3.0'
+
+
+def test_window_midnight():
+    assert updater.in_window('23:00-02:00', datetime(2026, 10, 20, 1, 0))
+    assert not updater.in_window('23:00-02:00', datetime(2026, 10, 20, 12, 0))

@@ -1,0 +1,525 @@
+"""Viska host protocol over HTTP and WebSocket without network administration."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import re
+import subprocess
+import time
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from typing import Any
+
+import numpy as np
+from fastapi import FastAPI, Request, WebSocket
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.websockets import WebSocketDisconnect
+
+from . import __version__
+from .asr import SAMPLE_RATE, pcm16_to_float32, resolve_device
+from .catalog import catalog, installed
+from .config import Settings, root_path
+from .control import Control
+from .progressive import Segmenter
+from .proofread import ProofreadTimeout, build
+from .scheduler import NotReady, Scheduler
+from .sdnotify import notify
+from .stats import Stats
+
+log = logging.getLogger(__name__)
+LANG = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+
+
+def language(value: Any) -> str | None:
+    if value is None or value in ("", "auto"):
+        return None
+    if not isinstance(value, str) or not LANG.fullmatch(value):
+        raise ValueError("invalid language")
+    return value.split("-")[0].lower()
+
+
+def decode_audio(data: bytes) -> np.ndarray:
+    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=False)
+    if result.returncode:
+        raise ValueError("undecodable audio")
+    return np.frombuffer(result.stdout[:len(result.stdout) // 4 * 4], dtype="<f4").copy()
+
+
+def create_app(settings: Settings, scheduler: Scheduler | None = None, provider: Any = None, control_socket: bool = True) -> FastAPI:
+    schedule = scheduler or Scheduler(settings)
+    current = settings
+    proof = provider or build(settings)
+    available = False
+    io = ThreadPoolExecutor(max_workers=4, thread_name_prefix="viska-io")
+    control = Control(schedule)
+    stats = Stats()
+    failures: dict[str, deque[float]] = defaultdict(deque)
+    active = 0
+    uploads = 0
+    in_flight_proofs: dict[Any, int] = defaultdict(int)
+    retired: set[Any] = set()
+    segment_tasks: set[asyncio.Task[Any]] = set()
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def refresh() -> None:
+        nonlocal available
+        if not current.proofread["enabled"]:
+            available = False
+        else:
+            try:
+                available = bool(await asyncio.get_running_loop().run_in_executor(io, proof.probe))
+            except Exception:  # noqa: BLE001 - optional provider failure is not fatal
+                available = False
+
+    async def periodic() -> None:
+        while True:
+            await asyncio.sleep(15)
+            await schedule.reap()
+
+    async def availability_loop() -> None:
+        while True:
+            await asyncio.sleep(30)
+            await refresh()
+
+    async def watchdog() -> None:
+        while True:
+            expected = time.monotonic() + 20
+            await asyncio.sleep(20)
+            lag = time.monotonic() - expected
+            running = schedule.job_started and time.monotonic() - schedule.job_started
+            if lag < 5 and (not running or running < max(120, 3 * schedule.job_audio_seconds)):
+                notify("WATCHDOG=1")
+
+    async def hourly() -> None:
+        while True:
+            await asyncio.sleep(3600)
+            stats.report(schedule, control.sessions)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        app.state.loop = asyncio.get_running_loop()
+        await refresh()
+        if control_socket:
+            await control.start()
+        await schedule.warm_home()
+        notify("READY=1")
+        tasks.extend(asyncio.create_task(coro()) for coro in (periodic, availability_loop, watchdog, hourly))
+        yield
+        notify("STOPPING=1")
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if segment_tasks:
+            await asyncio.gather(*segment_tasks, return_exceptions=True)
+        if control_socket:
+            await control.stop()
+        io.shutdown(wait=True, cancel_futures=False)
+        proof.close()
+        for old in retired:
+            old.close()
+        schedule.close()
+
+    app = FastAPI(title="Viska Server", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    async def progressive_decode(
+        ws: WebSocket, model_id: str, lang: str | None, segment: np.ndarray,
+        processed: list[str], session: object, reset: bool, cancelled: asyncio.Event,
+    ) -> None:
+        if cancelled.is_set():
+            return
+        previous = "" if reset else " ".join(processed)[-200:]
+        text = await schedule.transcribe(model_id, segment, lang, session, previous)
+        if cancelled.is_set():
+            return
+        processed.append(text)
+        await ws.send_json({"type": "partial", "seq": len(processed), "text": " ".join(processed).strip()})
+
+    async def reload(new: Settings) -> None:
+        nonlocal current, proof, available
+        new_provider = build(new)
+        previous = proof
+        ready = False
+        if new.proofread["enabled"]:
+            try:
+                ready = bool(await asyncio.get_running_loop().run_in_executor(io, new_provider.probe))
+            except Exception:  # noqa: BLE001 - optional provider failure is not fatal
+                log.warning("proofread_probe_failed")
+        proof = new_provider
+        schedule.settings = new
+        current = new
+        available = ready
+        # In-flight proofreading retains its provider until the worker finishes.
+        if in_flight_proofs[previous]:
+            retired.add(previous)
+        else:
+            previous.close()
+
+    app.state.reload = reload
+    app.state.control = control
+    app.state.scheduler = schedule
+    app.state.io = io
+
+    def peer_ip(peer: str | None, forwarded: str | None) -> str:
+        return forwarded.split(",", 1)[0].strip() if peer == "127.0.0.1" and forwarded else peer or "unknown"
+
+    def authorized(candidate: str | None, peer: str, limit: int) -> tuple[bool, bool]:
+        now = time.monotonic()
+        attempts = failures[peer]
+        while attempts and attempts[0] < now - 60:
+            attempts.popleft()
+        if len(attempts) > limit:
+            return False, True
+        if candidate and hmac.compare_digest(candidate, current.token):
+            return True, False
+        attempts.append(now)
+        return False, False
+
+    def bearer(header: str | None) -> str | None:
+        return header[7:].strip() if header and header[:7].lower() == "bearer " else None
+
+    def selected(lang: str | None, explicit: str | None = None, config: Settings | None = None) -> str:
+        mid = explicit or (config or current).model_for(lang)
+        if not mid or mid not in catalog() or not installed(mid):
+            raise NotReady("model_not_installed")
+        return mid
+
+    def release_provider(chosen_provider: Any) -> None:
+        in_flight_proofs[chosen_provider] -= 1
+        if not in_flight_proofs[chosen_provider] and chosen_provider in retired:
+            retired.remove(chosen_provider)
+            chosen_provider.close()
+
+    async def pipeline(audio: np.ndarray, lang: str | None, mode: str, prompt: str | None, config: Settings, session: object | None, raw: str | None = None, model_id: str | None = None) -> dict[str, Any]:
+        start = time.monotonic()
+        ms = len(audio) * 1000 // SAMPLE_RATE
+        asr_ms = 0
+        if raw is None:
+            if ms < 300:
+                raw = ""
+            else:
+                model = selected(lang, model_id, config)
+                t = time.monotonic()
+                raw = await schedule.transcribe(model, audio, lang, session)
+                asr_ms = int((time.monotonic() - t) * 1000)
+        text, warning, source = raw, None, None
+        proof_ms = 0
+        if mode == "intuitive" and raw:
+            if not available:
+                warning = "proofread_unavailable"
+            else:
+                if prompt and not config.proofread["allow_client_prompt"]:
+                    log.info("client_prompt_ignored")
+                t = time.monotonic()
+                chosen_provider = proof
+                in_flight_proofs[chosen_provider] += 1
+                worker = None
+                try:
+                    worker = asyncio.get_running_loop().run_in_executor(io, chosen_provider.proofread, raw, lang or "sv", prompt, config.proofread["allow_client_prompt"])
+                    worker.add_done_callback(lambda _: release_provider(chosen_provider))
+                    text, source = await asyncio.wait_for(asyncio.shield(worker), config.proofread["timeout_seconds"] + 1.0)
+                except (ProofreadTimeout, asyncio.TimeoutError):
+                    warning = "proofread_timeout"
+                except Exception:  # noqa: BLE001 - provider must not abort dictation
+                    warning = "proofread_failed"
+                finally:
+                    if worker is None:
+                        release_provider(chosen_provider)
+                proof_ms = int((time.monotonic() - t) * 1000)
+        result: dict[str, Any] = {"raw": raw, "text": text, "proofread_applied": source is not None, "warning": warning, "audio_ms": ms, "timings": {"asr_ms": asr_ms, "proof_ms": proof_ms, "total_ms": int((time.monotonic() - start) * 1000)}}
+        if source:
+            result["prompt_source"] = source
+        return result
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        device = resolve_device(current.device)
+        try:
+            install_profile = root_path("/etc/viska-server/install.env").read_text()
+        except OSError:
+            install_profile = ""
+        if device == "cuda" and (current.device == "rocm" or "ACCEL=rocm" in install_profile.splitlines()):
+            device = "rocm"
+        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "features": ["client_prompt"] + (["progressive"] if current.server["progressive"] else [])}
+        if not available:
+            result["proofread_reason"] = "disabled" if not current.proofread["enabled"] else "no_api_key" if current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key else "unreachable"
+        return result
+
+    @app.get("/v1/models")
+    async def models(request: Request) -> Response:
+        ok, throttled = authorized(bearer(request.headers.get("authorization")), peer_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for")), current.limits["auth_failures_per_minute"])
+        if not ok:
+            return JSONResponse({"error": "unauthorized"}, status_code=429 if throttled else 401, headers={"WWW-Authenticate": "Bearer"})
+        mapping = current.languages
+        effective = {k: v for k, v in mapping.items() if v and installed(v)}
+        if "auto" not in effective and current.model_for(None) in catalog() and installed(current.model_for(None)):
+            effective["auto"] = current.model_for(None)
+        rows = [{"id": key, "name": item["name"], "engine": item["engine"], "tier": item["tier"], "languages": item["languages"], "loaded": schedule.models.get(key) is not None and schedule.models[key].state == "gpu", "busy": bool(schedule.models.get(key) and schedule.models[key].leases), "languages_served": [k for k, v in effective.items() if v == key], "state": schedule.models[key].state if key in schedule.models else "unloaded"} for key, item in catalog().items() if installed(key)]
+        return JSONResponse({"models": rows, "loaded": [r["id"] for r in rows if r["loaded"]], "host_models": mapping, "effective": effective, "home": current.memory["home_model"]})
+
+    @app.websocket("/v1/dictate")
+    async def dictate(ws: WebSocket) -> None:
+        nonlocal active
+        ip = peer_ip(ws.client.host if ws.client else None, ws.headers.get("x-forwarded-for"))
+        ok, throttled = authorized(bearer(ws.headers.get("authorization")) or ws.query_params.get("token"), ip, current.limits["auth_failures_per_minute"])
+        if not ok:
+            try:
+                if throttled:
+                    await ws.close(code=4429)
+                    return
+                await ws.send_denial_response(Response("unauthorized", status_code=401))
+            except RuntimeError:
+                await ws.close(code=4429 if throttled else 4401)
+            return
+        await ws.accept()
+
+        async def error(code: str, message: str) -> None:
+            stats.errors_total += 1
+            await ws.send_json({"type": "error", "code": code, "message": message})
+            await ws.close(code=1000)
+
+        if control.draining or active >= current.server["max_sessions"]:
+            await error("not_ready", "busy")
+            return
+        active += 1
+        control.sessions += 1
+        stats.sessions_total += 1
+        config = current
+        buf = bytearray()
+        begun = time.monotonic()
+        lang: str | None = None
+        mode = "off"
+        start_prompt: str | None = None
+        started = False
+        granted = False
+        segmenter = Segmenter() if config.server["progressive"] else None
+        processed: list[str] = []
+        session = object()
+        start_model = ""
+        progressive_pending = bytearray()
+        progressive_job: asyncio.Task[Any] | None = None
+        progressive_backlog: deque[tuple[np.ndarray, bool]] = deque()
+        progressive_cancel = asyncio.Event()
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(ws.receive(), min(config.idle_timeout, max(0.001, 660 - (time.monotonic() - begun))))
+                except asyncio.TimeoutError:
+                    await error("bad_request", "timeout")
+                    return
+                if msg["type"] == "websocket.disconnect":
+                    return
+                frame = msg.get("bytes")
+                if frame is not None:
+                    if not started:
+                        await error("bad_request", "audio before start")
+                        return
+                    buf.extend(frame)
+                    if len(buf) > config.max_audio_seconds * SAMPLE_RATE * 2:
+                        await error("too_long", "audio exceeds limit")
+                        return
+                    if granted and segmenter:
+                        progressive_pending.extend(frame)
+                        if len(progressive_pending) < 2 * SAMPLE_RATE * 2:
+                            continue
+                        progressive_backlog.extend(await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending)))
+                        progressive_pending.clear()
+                        if progressive_job is not None and progressive_job.done():
+                            progressive_job.result()
+                            progressive_job = None
+                        if progressive_job is None and progressive_backlog:
+                            segment, reset = progressive_backlog.popleft()
+                            progressive_job = asyncio.create_task(progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel))
+                            segment_tasks.add(progressive_job)
+                            progressive_job.add_done_callback(segment_tasks.discard)
+                    continue
+                if progressive_job is not None and progressive_job.done():
+                    progressive_job.result()
+                    progressive_job = None
+                    if progressive_backlog and not progressive_cancel.is_set():
+                        segment, reset = progressive_backlog.popleft()
+                        progressive_job = asyncio.create_task(progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel))
+                        segment_tasks.add(progressive_job)
+                        progressive_job.add_done_callback(segment_tasks.discard)
+                text = msg.get("text") or ""
+                if len(text.encode()) > 32768:
+                    await error("bad_request", "message too large")
+                    return
+                try:
+                    data = json.loads(text)
+                    if not isinstance(data, dict):
+                        raise TypeError
+                    kind = data.get("type")
+                    if kind == "start":
+                        if started:
+                            raise ValueError("duplicate start")
+                        lang = language(data.get("lang"))
+                        mode = data.get("proofread") or "off"
+                        if mode not in ("off", "intuitive") or data.get("sample_rate", SAMPLE_RATE) != SAMPLE_RATE:
+                            raise ValueError("invalid start")
+                        start_prompt = data.get("prompt")
+                        if start_prompt is not None and (not isinstance(start_prompt, str) or len(start_prompt) > config.proofread["max_prompt_chars"]):
+                            raise ValueError("invalid prompt")
+                        model_id = selected(lang, data.get("model"), config)
+                        start_model = model_id
+                        started = True
+                        granted = bool(data.get("progressive") is True and config.server["progressive"])
+                        schedule.prefetch(model_id)
+                        await ws.send_json({"type": "ready", "progressive": granted})
+                    elif kind == "cancel":
+                        progressive_cancel.set()
+                        progressive_backlog.clear()
+                        await ws.close(code=1000)
+                        return
+                    elif kind == "end":
+                        if not started:
+                            raise ValueError("end before start")
+                        if "proofread" in data:
+                            mode = data["proofread"]
+                            if mode not in ("off", "intuitive"):
+                                raise ValueError("invalid proofread")
+                        end_lang = language(data["lang"]) if "lang" in data else lang
+                        if end_lang != lang:
+                            progressive_cancel.set()
+                            progressive_backlog.clear()
+                        if progressive_job is not None:
+                            await progressive_job
+                            progressive_job = None
+                        if end_lang == lang and progressive_backlog:
+                            while progressive_backlog:
+                                segment, reset = progressive_backlog.popleft()
+                                if not progressive_cancel.is_set():
+                                    await progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel)
+                        end_prompt = data.get("prompt", start_prompt)
+                        if end_prompt is not None and (not isinstance(end_prompt, str) or len(end_prompt) > config.proofread["max_prompt_chars"]):
+                            raise ValueError("invalid prompt")
+                        audio = pcm16_to_float32(buf)
+                        raw = None
+                        if granted and segmenter and end_lang == lang:
+                            if progressive_pending:
+                                for segment, reset in await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending)):
+                                    await progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel)
+                            tail = segmenter.tail()
+                            if len(tail) >= 0.3 * SAMPLE_RATE:
+                                processed.append(await schedule.transcribe(start_model, tail, lang, session, " ".join(processed)[-200:]))
+                            raw = " ".join(part for part in processed if part).strip()
+                        result = await pipeline(audio, end_lang, mode, end_prompt, config, session, raw, start_model if end_lang == lang else None)
+                        await ws.send_json({"type": "result", **result})
+                        await ws.close(code=1000)
+                        return
+                    else:
+                        raise ValueError("unknown message")
+                except (ValueError, TypeError) as exc:
+                    await error("bad_request", str(exc))
+                    return
+                except NotReady as exc:
+                    code = "model_not_installed" if str(exc) == "model_not_installed" else "not_ready"
+                    await error(code, str(exc))
+                    return
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:  # noqa: BLE001 - websocket cleanup boundary
+            log.error("dictate_failed type=%s", type(exc).__name__)
+            try:
+                await error("internal", "internal error")
+            except Exception:  # noqa: BLE001, S110 - disconnected socket
+                pass
+        finally:
+            progressive_cancel.set()
+            progressive_backlog.clear()
+            control.sessions -= 1
+            active -= 1
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcriptions(request: Request) -> Response:
+        nonlocal uploads
+        ip = peer_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for"))
+        ok, throttled = authorized(bearer(request.headers.get("authorization")), ip, current.limits["auth_failures_per_minute"])
+        if not ok:
+            return JSONResponse({"error": "unauthorized"}, status_code=429 if throttled else 401, headers={"WWW-Authenticate": "Bearer"})
+        config = current
+        limit = config.limits["max_upload_mb"] * 1048576
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                if int(length) > limit:
+                    return JSONResponse({"error": "too_long"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+        if control.draining or uploads >= config.server["max_sessions"]:
+            return JSONResponse({"error": "not_ready"}, status_code=503)
+        uploads += 1
+        control.sessions += 1
+        stats.sessions_total += 1
+        try:
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    return JSONResponse({"error": "too_long"}, status_code=413)
+                body.extend(chunk)
+            if not request.headers.get("content-type", "").lower().startswith("multipart/form-data;"):
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+
+            async def memory_stream():
+                for offset in range(0, len(body), 65536):
+                    yield bytes(body[offset:offset + 65536])
+
+            parser = MultiPartParser(request.headers, memory_stream(), max_files=1, max_fields=10, max_part_size=limit + 1)
+            # Starlette uses SpooledTemporaryFile; keep all allowed bytes in RAM.
+            parser.spool_max_size = limit + 1
+            try:
+                form = await parser.parse()
+            except (MultiPartException, KeyError, ValueError):
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+            try:
+                part = form.get("file")
+                if not isinstance(part, UploadFile):
+                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                model = form.get("model", "")
+                language_value = form.get("language", "sv")
+                response_format = form.get("response_format", "json")
+                proofread = form.get("proofread", "off")
+                prompt = form.get("prompt")
+                if not all(isinstance(v, str) for v in (model, language_value, response_format, proofread)) or (prompt is not None and not isinstance(prompt, str)):
+                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                assert isinstance(model, str) and isinstance(language_value, str) and isinstance(response_format, str) and isinstance(proofread, str)
+                assert prompt is None or isinstance(prompt, str)
+                try:
+                    lang = language(language_value)
+                    if proofread not in ("off", "intuitive") or response_format not in ("json", "text") or (prompt is not None and len(prompt) > config.proofread["max_prompt_chars"]):
+                        raise ValueError("invalid form")
+                except ValueError:
+                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                try:
+                    selected(lang, model or None, config)
+                except NotReady:
+                    return JSONResponse({"error": "model_not_installed"}, status_code=409)
+                data = await part.read()
+            finally:
+                await form.close()
+            try:
+                audio = await asyncio.get_running_loop().run_in_executor(io, decode_audio, data)
+                if len(audio) > config.max_audio_seconds * SAMPLE_RATE:
+                    return JSONResponse({"error": "too_long"}, status_code=413)
+                result = await pipeline(audio, lang, proofread, prompt, config, object(), model_id=model or None)
+            except ValueError:
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+            except NotReady:
+                return JSONResponse({"error": "not_ready"}, status_code=503)
+            except (OSError, subprocess.TimeoutExpired):
+                return JSONResponse({"error": "internal"}, status_code=500)
+        finally:
+            uploads -= 1
+            control.sessions -= 1
+        if response_format == "text":
+            return PlainTextResponse(result["text"])
+        response: dict[str, Any] = {"text": result["text"]}
+        if result["proofread_applied"]:
+            response["raw"] = result["raw"]
+        return JSONResponse(response)
+
+    return app

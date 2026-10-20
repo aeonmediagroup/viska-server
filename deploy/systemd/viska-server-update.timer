@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Viska Server updates
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

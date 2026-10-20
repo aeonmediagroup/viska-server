@@ -1,150 +1,322 @@
 #!/usr/bin/env bash
-# Viska Remote installer (idempotent). Run on the GPU machine:  sudo ./deploy/install.sh
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "Kör med sudo:  sudo $0" >&2
-  exit 1
-fi
-
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="$(dirname "$HERE")"
-PREFIX=/opt/viska-remote
-VENV="$PREFIX/venv"
-ETC=/etc/viska-remote
-ENVFILE="$ETC/env"
-STATE=/var/lib/viska-remote
-SVC_USER=viska-remote
-PORT_DEFAULT=8765
-
-say() { printf '\n==> %s\n' "$*"; }
-
-# ---- prerequisites ---------------------------------------------------------
-PYTHON=""
-for cand in python3.12 python3.13 python3.11 python3.14 python3; do
-  if command -v "$cand" >/dev/null 2>&1 &&
-     "$cand" -c 'import sys; sys.exit(0 if (3,11) <= sys.version_info[:2] < (3,15) else 1)'; then
-    PYTHON="$cand"; break
-  fi
+# release.py replaces this placeholder, or --pubkey-file provides a development key.
+VISKA_RELEASE_PUBKEY_PEM='__VISKA_RELEASE_PUBKEY__'
+VISKA_RELEASE_PUBKEY_PLACEHOLDER='__VISKA_RELEASE_PUB'"KEY__"
+VISKA_DEPLOY_BUNDLE_B64='__VISKA_DEPLOY_BUNDLE__'
+VISKA_DEPLOY_BUNDLE_PLACEHOLDER='__VISKA_DEPLOY_BUN'"DLE__"
+ROOT=${VISKA_SERVER_ROOT:-}
+if [[ -n $ROOT ]]; then ROOT=${ROOT%/}; fi
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+path() { printf '%s%s' "$ROOT" "$1"; }
+fail() { printf 'Viska Server: %s\n' "$*" >&2; exit 1; }
+ask() { local reply; printf '%s ' "$1" > /dev/tty; IFS= read -r reply < /dev/tty || :; printf '%s' "$reply"; }
+confirm() { local reply; [ "$YES" = 1 ] && return 0; reply=$(ask "$1 [y/N]"); [[ $reply == [yY]* ]]; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "Missing required command: $1"; }
+YES=0 EXPOSE='' ACCEL=auto DOMAIN='' PUBLIC_PORT=443 LANGS=sv,en HOME_MODEL='' BUDGET=1500 WHEEL='' CT2_WHEEL='' PUBKEY_FILE=''
+MANIFEST_URL=https://getviska.app/server/manifest.json
+MODEL_SV='' MODEL_EN='' MODEL_AUTO=''
+while (($#)); do
+    case $1 in
+        --yes) YES=1; shift ;;
+        --expose|--accel|--domain|--public-port|--languages|--model|--home|--budget|--wheel|--manifest-url|--ct2-wheel|--pubkey-file)
+            (($# >= 2)) || fail "Missing argument for $1"
+            flag=$1 value=$2; shift 2
+            case $flag in
+                --expose) EXPOSE=$value ;; --accel) ACCEL=$value ;; --domain) DOMAIN=$value; EXPOSE=caddy ;;
+                --public-port) PUBLIC_PORT=$value ;; --languages) LANGS=$value ;; --home) HOME_MODEL=$value ;;
+                --budget) BUDGET=$value ;; --wheel) WHEEL=$value ;; --manifest-url) MANIFEST_URL=$value ;;
+                --ct2-wheel) CT2_WHEEL=$value ;; --pubkey-file) PUBKEY_FILE=$value ;;
+                --model)
+                    case $value in
+                        sv=*) MODEL_SV=${value#*=} ;; en=*) MODEL_EN=${value#*=} ;; auto=*) MODEL_AUTO=${value#*=} ;;
+                        *) fail "Invalid --model LANG=ID" ;;
+                    esac ;;
+            esac ;;
+        --uninstall)
+            if [[ $VISKA_DEPLOY_BUNDLE_B64 != "$VISKA_DEPLOY_BUNDLE_PLACEHOLDER" ]]; then
+                uninstall_tmp=$(mktemp -d)
+                printf '%s' "$VISKA_DEPLOY_BUNDLE_B64" | base64 -d | tar -xz -C "$uninstall_tmp" uninstall.sh
+                bash "$uninstall_tmp/uninstall.sh" "${@:2}"
+                result=$?
+                rm -rf "$uninstall_tmp"
+                exit "$result"
+            fi
+            exec "$HERE/uninstall.sh" "${@:2}" ;;
+        *) fail "Unknown argument: $1" ;;
+    esac
 done
-if [ -z "$PYTHON" ]; then
-  echo "Hittar ingen Python 3.11-3.14. Installera t.ex.: sudo apt install python3 python3-venv" >&2
-  exit 1
+[[ $PUBLIC_PORT == 443 || $PUBLIC_PORT == 8443 || $PUBLIC_PORT == 10000 ]] || fail 'Invalid public port'
+[[ $BUDGET =~ ^[0-9]+$ ]] || fail 'Budget must be a nonnegative integer'
+[[ $ACCEL =~ ^(auto|cuda|rocm|cpu)$ ]] || fail 'Invalid accelerator'
+[[ -z $EXPOSE || $EXPOSE =~ ^(tailscale|caddy|none)$ ]] || fail 'Invalid exposure'
+[[ $MANIFEST_URL == https://* ]] || { [[ -n $WHEEL ]] || fail 'Manifest URL must use HTTPS'; }
+[ -z "$DOMAIN" ] || [[ $DOMAIN =~ ^[[:alnum:]-]+(\.[[:alnum:]-]+)+$ ]] || fail 'Invalid domain'
+[ "$(id -u)" -eq 0 ] || fail 'Run as root (sudo)'
+need python3; need openssl; need systemctl; need apt-get
+if [ -z "$ROOT" ]; then
+    [ -d /run/systemd/system ] || fail 'systemd is required'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [[ ${ID:-} == ubuntu || ${ID:-} == debian || " ${ID_LIKE:-} " == *' debian '* ]] || fail 'Ubuntu or Debian required'
+    [[ $(uname -m) == x86_64 ]] || fail 'x86_64 is required'
+    for disk in /opt /var/lib; do
+        free_kb=$(df -Pk "$disk" | awk 'NR==2 {print $4}')
+        (( free_kb >= 10485760 )) || fail "At least 10 GB free required on $disk"
+    done
 fi
-command -v ffmpeg >/dev/null 2>&1 || echo "VARNING: ffmpeg saknas (behövs bara för POST /v1/audio/transcriptions): sudo apt install ffmpeg"
-command -v nvidia-smi >/dev/null 2>&1 || echo "VARNING: nvidia-smi saknas. Är NVIDIA-drivrutinen installerad (>= 570 för RTX 5090)?"
-
-# ---- user and directories --------------------------------------------------
-say "Användare och kataloger"
-if ! id "$SVC_USER" >/dev/null 2>&1; then
-  useradd --system --home-dir "$STATE" --shell /usr/sbin/nologin "$SVC_USER"
-fi
-# GPU device nodes are usually world-accessible; add to video/render if present.
-for g in video render; do getent group "$g" >/dev/null && usermod -aG "$g" "$SVC_USER" || true; done
-install -d -m 0755 "$PREFIX" "$PREFIX/bin"
-install -d -m 0750 -o "$SVC_USER" -g "$SVC_USER" "$STATE" "$STATE/models" "$STATE/hf"
-install -d -m 0755 "$ETC"
-
-# ---- python environment ----------------------------------------------------
-say "Python-miljö ($PYTHON) i $VENV"
-if [ ! -x "$VENV/bin/python" ]; then
-  if command -v uv >/dev/null 2>&1; then
-    uv venv --python "$PYTHON" "$VENV"
-  else
-    "$PYTHON" -m venv "$VENV"
-  fi
-fi
-if command -v uv >/dev/null 2>&1; then
-  PIP=(uv pip install --python "$VENV/bin/python")
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' || fail 'Python 3.10 or later required'
+if [[ -z $ROOT ]]; then
+    VENV_PROBE=$(mktemp -d)
+    if ! python3 -m venv "$VENV_PROBE/check" >/dev/null 2>&1; then apt-get install -y python3-venv; fi
+    rm -rf "$VENV_PROBE"
 else
-  "$VENV/bin/python" -m pip install --quiet --upgrade pip
-  PIP=("$VENV/bin/python" -m pip install)
+    python3 -m venv --help >/dev/null 2>&1 || apt-get install -y python3-venv
 fi
-
-say "Installerar viska-remote och beroenden (faster-whisper, CTranslate2 >= 4.6)"
-# CUDA 12 runtime libs for CTranslate2 (cuBLAS + cuDNN 9), same as Viska's GPU setup.
-# RTX 5090 = Blackwell (sm_120): needs CTranslate2 >= 4.6 (built with CUDA 12.8).
-"${PIP[@]}" "$SRC" "nvidia-cublas-cu12" "nvidia-cudnn-cu12==9.*"
-
-# ---- launcher (mirrors Viska's /usr/bin/viska) -------------------------------
-say "Startskript $PREFIX/bin/viska-remote-run"
-cat > "$PREFIX/bin/viska-remote-run" <<'WRAP'
-#!/bin/sh
-venv=/opt/viska-remote/venv
-cuda_libs=
-for cuda_lib in "$venv"/lib/python*/site-packages/nvidia/cublas/lib \
-                "$venv"/lib/python*/site-packages/nvidia/cudnn/lib; do
-  if [ -d "$cuda_lib" ]; then
-    cuda_libs="${cuda_libs:+$cuda_libs:}$cuda_lib"
-  fi
+if ! command -v ffmpeg >/dev/null 2>&1; then apt-get install -y ffmpeg; fi
+if [[ $ACCEL == auto ]]; then
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+        ACCEL=cuda
+    elif [[ -e $(path /dev/kfd) ]] && command -v rocminfo >/dev/null 2>&1 && rocminfo >/dev/null 2>&1; then
+        ACCEL=rocm
+    elif command -v lspci >/dev/null 2>&1 && lspci | grep -qi nvidia; then
+        fail 'NVIDIA GPU detected without working driver. On Ubuntu run: sudo ubuntu-drivers install; reboot and rerun the installer.'
+    else
+        confirm 'No GPU found; install CPU-only (much slower)?' || fail 'CPU install declined'
+        ACCEL=cpu
+    fi
+fi
+if [[ $ACCEL == rocm && -z $CT2_WHEEL ]]; then fail 'ROCm requires --ct2-wheel PATH|URL (experimental)'; fi
+if [[ $CT2_WHEEL == http://* ]]; then fail 'ROCm wheel must be a local path or HTTPS URL'; fi
+if [[ -z $EXPOSE ]]; then
+    if command -v tailscale >/dev/null 2>&1; then EXPOSE=tailscale; else EXPOSE=none; fi
+fi
+[[ $EXPOSE != caddy || -n $DOMAIN ]] || fail 'Caddy exposure requires --domain DOMAIN'
+if [[ $YES != 1 ]]; then
+    if [[ $LANGS == sv,en && -z $MODEL_SV && -z $MODEL_EN ]]; then
+        selected=$(ask 'Languages (sv,en / sv / en / multilingual) [sv,en]:')
+        [[ -z $selected ]] || LANGS=$selected
+    fi
+fi
+MULTILINGUAL=0
+if [[ $LANGS == multilingual ]]; then
+    MULTILINGUAL=1
+    if [[ $YES != 1 && -z $MODEL_SV ]]; then
+        printf 'Multilingual model: 1 whisper-large-v3-turbo-ct2; 2 whisper-large-v3-ct2; 3 kb-whisper-medium-ct2; 4 skip\n' > /dev/tty
+        selected=$(ask 'Choose [1]:')
+        case $selected in ''|1) MODEL_SV=whisper-large-v3-turbo-ct2 ;; 2) MODEL_SV=whisper-large-v3-ct2 ;; 3) MODEL_SV=kb-whisper-medium-ct2 ;; 4) MODEL_SV='' ;; *) fail 'Invalid selection' ;; esac
+    else
+        MODEL_SV=${MODEL_SV:-whisper-large-v3-turbo-ct2}
+    fi
+    MODEL_EN=${MODEL_EN:-$MODEL_SV}
+    LANGS=sv,en
+fi
+case "$LANGS" in sv|en|sv,en|en,sv) ;; *) fail 'Languages must be sv,en, sv, en or multilingual' ;; esac
+[[ ,$LANGS, == *,sv,* ]] || MODEL_SV=
+[[ ,$LANGS, == *,en,* ]] || MODEL_EN=
+choose_model() {
+    local lang=$1 selection
+    if [[ $lang == sv ]]; then
+        printf 'Swedish: 1 kb-whisper-small-ct2; 2 kb-whisper-medium-ct2; 3 kb-whisper-large-ct2; 4 skip\n' > /dev/tty
+        selection=$(ask 'Choose [2]:')
+        case $selection in 1) MODEL_SV=kb-whisper-small-ct2 ;; ''|2) MODEL_SV=kb-whisper-medium-ct2 ;; 3) MODEL_SV=kb-whisper-large-ct2 ;; 4) MODEL_SV= ;; *) fail 'Invalid selection' ;; esac
+    else
+        printf 'English: 1 whisper-medium-en-ct2; 2 whisper-large-v3-turbo-ct2; 3 whisper-large-v3-ct2; 4 skip\n' > /dev/tty
+        selection=$(ask 'Choose [1]:')
+        case $selection in ''|1) MODEL_EN=whisper-medium-en-ct2 ;; 2) MODEL_EN=whisper-large-v3-turbo-ct2 ;; 3) MODEL_EN=whisper-large-v3-ct2 ;; 4) MODEL_EN= ;; *) fail 'Invalid selection' ;; esac
+    fi
+}
+if [[ ,$LANGS, == *,sv,* && -z $MODEL_SV && $MULTILINGUAL != 1 ]]; then if [[ $YES == 1 ]]; then MODEL_SV=kb-whisper-medium-ct2; else choose_model sv; fi; fi
+if [[ ,$LANGS, == *,en,* && -z $MODEL_EN && $MULTILINGUAL != 1 ]]; then if [[ $YES == 1 ]]; then MODEL_EN=whisper-medium-en-ct2; else choose_model en; fi; fi
+if [[ $HOME_MODEL == none ]]; then HOME_MODEL=''; else HOME_MODEL=${HOME_MODEL:-${MODEL_SV:-$MODEL_EN}}; fi
+for model in "$MODEL_SV" "$MODEL_EN" "$MODEL_AUTO" "$HOME_MODEL"; do
+    [[ -z $model || $model =~ ^[a-zA-Z0-9_-]+$ ]] || fail 'Invalid model ID'
 done
-if [ -n "$cuda_libs" ]; then
-  export LD_LIBRARY_PATH="$cuda_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if ! id viska-server >/dev/null 2>&1; then useradd --system --home-dir /var/lib/viska-server --shell /usr/sbin/nologin viska-server; fi
+if [[ $ACCEL == rocm ]]; then for group in video render; do if getent group "$group" >/dev/null; then usermod -aG "$group" viska-server; fi; done; fi
+install -d -m 0755 "$(path /opt/viska-server/bin)" "$(path /opt/viska-server/releases)" "$(path /etc/viska-server/prompts)" "$(path /etc/systemd/system)" "$(path /usr/local/bin)"
+install -d -m 0750 -o viska-server -g viska-server "$(path /var/lib/viska-server)" "$(path /var/lib/viska-server/models)" "$(path /var/lib/viska-server/hf)"
+install -d -m 0700 "$(path /var/lib/viska-server-updater)"
+if [[ -n $PUBKEY_FILE ]]; then PUBKEY=$PUBKEY_FILE; else
+    [[ $VISKA_RELEASE_PUBKEY_PEM != "$VISKA_RELEASE_PUBKEY_PLACEHOLDER" ]] || fail 'Installer has no release key; supply --pubkey-file for development'
+    PUBKEY=$(mktemp); printf '%s\n' "$VISKA_RELEASE_PUBKEY_PEM" > "$PUBKEY"
 fi
-exec "$venv/bin/python" -m viska_remote "$@"
-WRAP
-chmod 0755 "$PREFIX/bin/viska-remote-run"
-
-# ---- configuration ---------------------------------------------------------
-say "Konfiguration $ENVFILE"
-if [ ! -f "$ENVFILE" ]; then
-  TOKEN="$("$VENV/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))')"
-  OLLAMA_KEY="${OLLAMA_API_KEY:-}"
-  if [ -z "$OLLAMA_KEY" ] && [ -t 0 ]; then
-    read -r -p "Ollama Cloud API-nyckel (Enter = hoppa över, ingen korrekturläsning): " OLLAMA_KEY || true
-  fi
-  umask 077
-  sed -e "s|^VISKA_REMOTE_TOKEN=.*|VISKA_REMOTE_TOKEN=$TOKEN|" \
-      -e "s|^OLLAMA_API_KEY=.*|OLLAMA_API_KEY=$OLLAMA_KEY|" \
-      "$HERE/env.example" > "$ENVFILE"
-  echo "Skapade $ENVFILE med ny token."
+WORK=$(mktemp -d)
+DEPLOY_DIR=$HERE
+if [[ $VISKA_DEPLOY_BUNDLE_B64 != "$VISKA_DEPLOY_BUNDLE_PLACEHOLDER" ]]; then
+    DEPLOY_DIR=$WORK/deploy
+    mkdir -p "$DEPLOY_DIR"
+    printf '%s' "$VISKA_DEPLOY_BUNDLE_B64" | base64 -d | tar -xz -C "$DEPLOY_DIR"
+fi
+cleanup() { rm -rf "$WORK"; if [[ -z $PUBKEY_FILE ]]; then rm -f "$PUBKEY"; fi; }
+trap cleanup EXIT
+if [[ -n $WHEEL ]]; then
+    [[ -f $WHEEL ]] || fail "Local wheel missing: $WHEEL"
+    WHEEL_NAME=$(basename "$WHEEL")
+    cp "$WHEEL" "$WORK/$WHEEL_NAME"
+    VERSION=$(python3 - "$WHEEL" <<'PY'
+import re,sys
+m=re.search(r'viska_server-([0-9]+(?:\.[0-9]+){2}(?:[a-zA-Z0-9.]*)?)-', sys.argv[1].rsplit('/',1)[-1])
+if not m: raise SystemExit('Invalid Viska Server wheel filename')
+print(m.group(1))
+PY
+)
 else
-  echo "$ENVFILE finns redan, lämnas orörd."
+    need curl; need base64
+    curl -fsSL --max-filesize 65536 "$MANIFEST_URL" -o "$WORK/manifest.json"
+    [[ $(wc -c < "$WORK/manifest.json" | tr -d ' ') -le 65536 ]] || fail 'Manifest too large'
+    curl -fsSL --max-filesize 4096 "$MANIFEST_URL.sig" -o "$WORK/manifest.json.sig"
+    base64 -d < "$WORK/manifest.json.sig" > "$WORK/signature.bin" || fail 'Invalid manifest signature encoding'
+    openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin -in "$WORK/manifest.json" -sigfile "$WORK/signature.bin" >/dev/null || fail 'Manifest signature verification failed (OpenSSL 3 required)'
+    python3 - "$WORK/manifest.json" > "$WORK/manifest-fields" <<'PY'
+import json,re,sys
+m=json.load(open(sys.argv[1]))
+w=m['wheel']; v=m['version']
+assert m['product']=='viska-server' and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', v)
+assert w['url'].startswith('https://') and 0<int(w['size'])<=200*1024*1024
+assert re.fullmatch('[0-9a-fA-F]{64}',w['sha256'])
+assert isinstance(m.get('seq'), int) and not isinstance(m['seq'],bool) and m['seq']>0
+print(v,w['url'],w['sha256'],w['size'],m['seq'])
+PY
+    read -r VERSION WHEEL_URL SHA SIZE INITIAL_SEQ < "$WORK/manifest-fields"
+    WHEEL_NAME=${WHEEL_URL##*/}
+    case $WHEEL_NAME in viska_server-*.whl) ;; *) fail 'Invalid wheel filename' ;; esac
+    [[ $WHEEL_NAME =~ ^viska_server-[a-zA-Z0-9_.+-]+\.whl$ ]] || fail 'Invalid wheel filename'
+    curl -fsSL --max-filesize 209715200 "$WHEEL_URL" -o "$WORK/$WHEEL_NAME"
+    [[ $(wc -c < "$WORK/$WHEEL_NAME" | tr -d ' ') == "$SIZE" ]] || fail 'Wheel size mismatch'
+    [[ $(openssl dgst -sha256 "$WORK/$WHEEL_NAME" | awk '{print $NF}') == "$SHA" ]] || fail 'Wheel SHA256 mismatch'
+    [[ $INITIAL_SEQ =~ ^[0-9]+$ ]] || fail 'Invalid manifest seq'
+    if [[ -f $(path /var/lib/viska-server-updater/state.json) ]]; then
+        stored_seq=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("seq",0))' "$(path /var/lib/viska-server-updater/state.json)")
+        ((INITIAL_SEQ >= stored_seq)) || fail 'Refusing to downgrade installed release'
+    fi
 fi
-chown root:root "$ENVFILE"
-chmod 0600 "$ENVFILE"   # systemd reads it as root; nobody else can read the token
-if grep -q '^OLLAMA_API_KEY=$' "$ENVFILE"; then
-  echo "OBS: OLLAMA_API_KEY är tom. Fyll i den i $ENVFILE och kör: sudo systemctl restart viska-remote"
+RELEASE=$(path "/opt/viska-server/releases/$VERSION")
+if [[ ! -x $RELEASE/bin/viska-server ]]; then
+    STAGING=${RELEASE}.tmp
+    rm -rf "$STAGING"
+    python3 -m venv "$STAGING"
+    case $ACCEL in cuda) "$STAGING/bin/python" -m pip install "$WORK/${WHEEL_NAME}[cuda]" ;; *) "$STAGING/bin/python" -m pip install "$WORK/$WHEEL_NAME" ;; esac
+    if [[ $ACCEL == rocm ]]; then "$STAGING/bin/python" -m pip install "$CT2_WHEEL"; fi
+    mv "$STAGING" "$RELEASE"
 fi
-
-# ---- systemd ---------------------------------------------------------------
-say "systemd-tjänst"
-install -m 0644 "$HERE/viska-remote.service" /etc/systemd/system/viska-remote.service
-# Återanvänd Viska-appens redan nedladdade KB-Whisper Large CT2 om den finns (ingen dubbel nedladdning).
-"$HERE/use-viska-model.sh" --auto || true
-systemctl daemon-reload
-systemctl enable viska-remote.service
-systemctl restart viska-remote.service
-
-# ---- tailscale ---------------------------------------------------------------
-PORT="$(grep -E '^PORT=' "$ENVFILE" | tail -1 | cut -d= -f2)"
-PORT="${PORT:-$PORT_DEFAULT}"
-URL=""
-if command -v tailscale >/dev/null 2>&1; then
-  say "Tailscale serve (HTTPS 443 -> 127.0.0.1:$PORT, endast tailnet)"
-  if tailscale serve --bg --https=443 "http://127.0.0.1:$PORT"; then
-    DNS="$(tailscale status --json 2>/dev/null |
-      "$VENV/bin/python" -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
-    [ -n "$DNS" ] && URL="https://$DNS"
-  else
-    echo "VARNING: 'tailscale serve' misslyckades. Aktivera HTTPS-certifikat i Tailscale admin (DNS -> HTTPS Certificates) och kör om." >&2
-  fi
-else
-  echo "VARNING: tailscale saknas. Installera Tailscale och kör: sudo tailscale serve --bg --https=443 http://127.0.0.1:$PORT" >&2
+install -m 0755 "$DEPLOY_DIR/bin/viska-server" "$(path /opt/viska-server/bin/viska-server)"
+install -m 0755 "$DEPLOY_DIR/bin/viska-server-updater" "$(path /opt/viska-server/bin/viska-server-updater)"
+ln -sfn "$RELEASE" "$(path /opt/viska-server/current)"
+ln -sfn "$(path /opt/viska-server/bin/viska-server)" "$(path /usr/local/bin/viska-server)"
+ETC=$(path /etc/viska-server)
+if [[ ! -f $ETC/secrets.env ]]; then
+    TOKEN=$(openssl rand -base64 48 | tr -d '\n/+=' | cut -c1-48)
+    KEY=
+    LEGACY=$(path /etc/viska-remote/env)
+    if [[ -f $LEGACY ]]; then
+        previous_token=$(grep '^VISKA_REMOTE_TOKEN=' "$LEGACY" | head -n 1 | cut -d= -f2- || :)
+        [[ -z $previous_token ]] || TOKEN=$previous_token
+        KEY=$(grep '^OLLAMA_API_KEY=' "$LEGACY" | head -n 1 | cut -d= -f2- || :)
+    elif [[ $YES != 1 ]]; then
+        printf 'Ollama Cloud API key (empty skips): ' > /dev/tty
+        IFS= read -rs KEY < /dev/tty || :
+        printf '\n' > /dev/tty
+    fi
+    (umask 027; printf 'VISKA_SERVER_TOKEN=%s\nOLLAMA_API_KEY=%s\nOPENAI_COMPAT_API_KEY=\n' "$TOKEN" "$KEY" > "$ETC/secrets.env")
+    chown root:viska-server "$ETC/secrets.env"; chmod 0640 "$ETC/secrets.env"
 fi
-
-# ---- summary ---------------------------------------------------------------
-TOKEN_SHOWN="$(grep -E '^VISKA_REMOTE_TOKEN=' "$ENVFILE" | cut -d= -f2-)"
-cat <<EOF
-
-=====================================================================
-Viska Remote är installerad.
-
-  URL:    ${URL:-<kör 'tailscale serve status' för att se ts.net-adressen>}
-  Token:  $TOKEN_SHOWN
-
-Första starten laddar ned KB-Whisper Large (ca 3 GB) och värmer upp modellen.
-Följ förloppet:   journalctl -u viska-remote -f
-Kontrollera:      curl ${URL:-http://127.0.0.1:$PORT}/health     (ready ska bli true)
-=====================================================================
+if [[ -f $(path /etc/viska-remote/env) ]] && confirm 'Disable old viska-remote service (same port)?'; then systemctl disable --now viska-remote; fi
+PUBLIC_URL=
+if [[ $EXPOSE == tailscale ]]; then
+    need tailscale
+    tailscale serve --bg "--https=$PUBLIC_PORT" http://127.0.0.1:8765
+    DNS=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("Self",{}).get("DNSName","").rstrip("."))')
+    if [[ -n $DNS ]]; then PUBLIC_URL="https://$DNS"; if [[ $PUBLIC_PORT != 443 ]]; then PUBLIC_URL+=":$PUBLIC_PORT"; fi; fi
+elif [[ $EXPOSE == caddy ]]; then
+    need curl; need gpg
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
+    install -d -m 0755 "$(path /usr/share/keyrings)" "$(path /etc/apt/sources.list.d)"
+    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --batch --yes --dearmor -o "$(path /usr/share/keyrings/caddy-stable-archive-keyring.gpg)"
+    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o "$(path /etc/apt/sources.list.d/caddy-stable.list)"
+    if [[ -n $ROOT ]]; then
+        sed -i.bak "s|/usr/share/keyrings/|$ROOT/usr/share/keyrings/|g" "$(path /etc/apt/sources.list.d/caddy-stable.list)"
+        rm -f "$(path /etc/apt/sources.list.d/caddy-stable.list.bak)"
+    fi
+    apt-get update; apt-get install -y caddy
+    install -d -m 0755 "$(path /etc/caddy/Caddyfile.d)"
+    cat > "$(path /etc/caddy/Caddyfile.d/viska-server.caddy)" <<EOF
+$DOMAIN {
+    request_body {
+        max_size 64MB
+    }
+    reverse_proxy 127.0.0.1:8765
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        -Server
+    }
+    log {
+        output file /var/log/caddy/viska-server.log
+        format filter {
+            wrap json
+            fields {
+                request>uri query {
+                    delete token
+                }
+            }
+        }
+    }
+}
 EOF
+    CADDYFILE=$(path /etc/caddy/Caddyfile)
+    touch "$CADDYFILE"
+    grep -Fxq 'import Caddyfile.d/*.caddy' "$CADDYFILE" || printf '\nimport Caddyfile.d/*.caddy\n' >> "$CADDYFILE"
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then ufw allow 80/tcp; ufw allow 443/tcp; fi
+    systemctl reload caddy
+    PUBLIC_URL="https://$DOMAIN"
+fi
+if [[ ! -f $ETC/config.toml ]]; then
+    python3 - "$DEPLOY_DIR/config.toml.in" "$ETC/config.toml" "$MODEL_SV" "$MODEL_EN" "$HOME_MODEL" "$BUDGET" "$PUBLIC_URL" "$MANIFEST_URL" <<'PY'
+from pathlib import Path
+import sys
+source, target, sv, en, home, budget, url, manifest = sys.argv[1:]
+s=Path(source).read_text()
+for k,v in {'SV':sv,'EN':en,'HOME':home,'BUDGET':budget,'PUBLIC_URL':url,'MANIFEST_URL':manifest}.items():
+    s=s.replace('@'+k+'@', v.replace('\\','\\\\').replace('"','\\"'))
+Path(target).write_text(s)
+PY
+    chown root:viska-server "$ETC/config.toml"; chmod 0640 "$ETC/config.toml"
+fi
+printf 'ACCEL=%s\nEXPOSE=%s\nPUBLIC_URL=%s\n' "$ACCEL" "$EXPOSE" "$PUBLIC_URL" > "$ETC/install.env"
+chmod 0644 "$ETC/install.env"
+for unit in viska-server.service viska-server-update.service viska-server-update.timer; do
+    install -m 0644 "$DEPLOY_DIR/systemd/$unit" "$(path "/etc/systemd/system/$unit")"
+done
+DROP=$(path /etc/systemd/system/viska-server.service.d)
+install -d -m 0755 "$DROP"
+MEM_KB=$(awk '/^MemTotal:/ { print $2; exit }' "$(path /proc/meminfo)")
+[[ $MEM_KB =~ ^[0-9]+$ ]] || fail 'Cannot read MemTotal from /proc/meminfo'
+printf '[Service]\nMemoryHigh=%sK\nMemoryMax=%sK\nMemorySwapMax=0\n' "$((MEM_KB * 70 / 100))" "$((MEM_KB * 85 / 100))" > "$DROP/10-memory.conf"
+if [[ $ACCEL == rocm ]]; then printf '[Service]\nSupplementaryGroups=video render\n' > "$DROP/20-rocm.conf"; else rm -f "$DROP/20-rocm.conf"; fi
+systemctl daemon-reload
+models=()
+for model in "$MODEL_SV" "$MODEL_EN" "$MODEL_AUTO"; do
+    if [[ -n $model ]]; then
+        found=0
+        for existing in "${models[@]+"${models[@]}"}"; do [[ $existing != "$model" ]] || found=1; done
+        [[ $found == 1 ]] || models+=("$model")
+    fi
+done
+if ((${#models[@]})); then "$(path /opt/viska-server/bin/viska-server)" models install "${models[@]}"; fi
+systemctl enable --now viska-server.service
+READY=0
+for _ in $(seq 1 300); do
+    if curl -fsS http://127.0.0.1:8765/health 2>/dev/null | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ready") is True else 1)' 2>/dev/null; then READY=1; break; fi
+    if [[ -n $ROOT ]]; then break; fi
+    sleep 1
+done
+if [[ $READY != 1 ]]; then printf 'WARNING: Viska Server did not become ready within 300 seconds. Check journalctl -u viska-server.\n' >&2; fi
+systemctl enable --now viska-server-update.timer
+printf '\nViska Server %s installed; accelerator=%s, exposure=%s, URL=%s\n' "$VERSION" "$ACCEL" "$EXPOSE" "${PUBLIC_URL:-local only}"
+if [[ -n ${INITIAL_SEQ:-} && ! -f $(path /var/lib/viska-server-updater/state.json) ]]; then
+    printf '{"seq":%s,"bad_versions":[]}\n' "$INITIAL_SEQ" > "$(path /var/lib/viska-server-updater/state.json)"
+    chmod 0600 "$(path /var/lib/viska-server-updater/state.json)"
+fi
+"$(path /opt/viska-server/bin/viska-server)" pair

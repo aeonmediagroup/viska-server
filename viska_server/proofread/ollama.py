@@ -1,0 +1,25 @@
+"""Ollama Cloud and local Ollama chat provider."""
+from __future__ import annotations
+
+from .base import ProofreadFailed, Provider
+
+
+class OllamaProvider(Provider):
+    def __init__(self, cloud: bool, model: str, timeout: float, key: str = "", base_url: str = "") -> None:
+        self.cloud = cloud
+        super().__init__(model or ("deepseek-v4.1-flash:1017" if cloud else "gemma4"), timeout, key, base_url or ("https://ollama.com" if cloud else "http://127.0.0.1:11434"))
+
+    def probe(self) -> bool:
+        if self.cloud:
+            return bool(self.key)
+        try:
+            return self.client.get(f"{self.base_url}/api/version").status_code == 200
+        except Exception:  # noqa: BLE001 - optional local service
+            return False
+
+    def request(self, messages: list[dict[str, str]]) -> str:
+        headers = {"Authorization": f"Bearer {self.key}"} if self.cloud else {}
+        response = self.client.post(f"{self.base_url}/api/chat", headers=headers, json={"model": self.model, "messages": messages, "stream": False, "think": False, "options": {"temperature": 0}})
+        if response.status_code >= 400:
+            raise ProofreadFailed(f"HTTP {response.status_code}")
+        return str(response.json().get("message", {}).get("content", ""))

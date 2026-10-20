@@ -1,0 +1,81 @@
+# Viska Server configuration. Edit this file as root; run viska-server config check.
+# Schema version; migrations preserve comments.
+schema = 1
+
+[server]
+# Bind only to localhost; Tailscale or Caddy terminates HTTPS.
+host = "127.0.0.1"
+# HTTP and WebSocket listen port.
+port = 8765
+# Pairing address shown to clients.
+public_url = "@PUBLIC_URL@"
+# Maximum concurrent dictation sessions.
+max_sessions = 4
+# Progressive transcription is opt-in.
+progressive = false
+
+[languages]
+# Catalog model ID for Swedish; empty skips the language.
+sv = "@SV@"
+# Catalog model ID for English; empty skips the language.
+en = "@EN@"
+# Model for automatic language detection; empty uses first language.
+auto = ""
+
+[memory]
+# Preferred resident GPU model; empty disables the home model.
+home_model = "@HOME@"
+# Soft GPU memory budget in MiB; zero uses only available memory.
+gpu_budget_mb = @BUDGET@
+# Device memory always reserved in MiB.
+reserve_mb = 512
+# Minutes before idle non-home models unload.
+unload_after_minutes = 30
+# Minutes before returning to a parked home model.
+return_home_after_minutes = 10
+# Maximum parked models in CPU memory.
+max_parked_models = 1
+
+[device]
+# Accelerator selection: auto, cuda, rocm, cpu.
+device = "auto"
+# Compute type: auto chooses int8_float16 on GPU and int8 on CPU.
+compute_type = "auto"
+# GPU index when multiple GPUs are present.
+gpu_index = 0
+
+[proofread]
+# Whether to run proofreading.
+enabled = true
+# Provider: ollama_cloud, ollama_local, openai_compatible.
+provider = "ollama_cloud"
+# Provider default model when empty.
+model = ""
+# Local or OpenAI-compatible endpoint URL.
+base_url = ""
+# Proofreading request timeout in seconds.
+timeout_seconds = 4.0
+# Allow clients to override the proofreading prompt.
+allow_client_prompt = true
+# Maximum client prompt length.
+max_prompt_chars = 4000
+# VRAM budget for an on-device proofreading model.
+local_vram_mb = 0
+
+[limits]
+# Maximum duration of audio.
+max_audio_seconds = 600
+# Idle dictation session timeout.
+idle_timeout_seconds = 30
+# Maximum HTTP audio upload size in MiB.
+max_upload_mb = 64
+# Maximum auth failures per client IP per minute.
+auth_failures_per_minute = 10
+
+[updates]
+# auto, notify, or off.
+mode = "auto"
+# Local-time automatic installation window.
+window = "03:00-05:00"
+# HTTPS address of signed release manifest.
+manifest_url = "@MANIFEST_URL@"

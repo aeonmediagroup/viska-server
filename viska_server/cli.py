@@ -1,0 +1,280 @@
+"""Local administration for Viska Server; never sends secrets to logs."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+import tomlkit
+
+from . import __version__
+from .catalog import catalog, install, installed, model_path
+from .config import CONFIG, SECRETS, ConfigError, Settings, migrate, read_secrets, root_path
+from .control import request
+
+
+def root_required() -> None:
+    if os.geteuid() != 0 and not os.environ.get("VISKA_SERVER_ROOT"):
+        raise PermissionError("This command requires root (sudo).")
+
+
+def reload_service() -> None:
+    if not os.environ.get("VISKA_SERVER_ROOT"):
+        subprocess.run(["systemctl", "reload", "viska-server"], check=True)
+
+
+def config_set(key: str, value: str) -> None:
+    root_required()
+    section, sep, field = key.partition(".")
+    if not sep or not field:
+        raise ValueError("Expected SECTION.KEY")
+    path = root_path(CONFIG)
+    doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    if section not in doc:
+        raise ValueError("Unknown section")
+    original = path.read_bytes()
+    parsed: object = value
+    if value in ("true", "false"):
+        parsed = value == "true"
+    elif value.isdecimal():
+        parsed = int(value)
+    else:
+        try:
+            if "." in value and value.replace(".", "", 1).isdecimal():
+                parsed = float(value)
+        except ValueError:
+            pass
+    doc[section][field] = parsed
+    path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+    try:
+        Settings.load()
+    except Exception:
+        path.write_bytes(original)
+        raise
+    reload_service()
+
+
+def secret_set(key: str, value: str) -> None:
+    root_required()
+    path = root_path(SECRETS)
+    data = read_secrets()
+    data[key] = value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write("".join(f"{k}={v}\n" for k, v in data.items()))
+    finally:
+        path.chmod(0o640)
+    reload_service()
+
+
+def prompt_file(lang: str) -> Path:
+    if lang not in ("sv", "en"):
+        raise ValueError("Prompt language must be sv or en")
+    return root_path(f"/etc/viska-server/prompts/{lang}.txt")
+
+
+def edit(path: Path) -> None:
+    editor = os.environ.get("EDITOR", "vi")
+    subprocess.run([editor, str(path)], check=True)
+
+
+def serve() -> None:
+    import logging
+    import signal
+
+    import uvicorn
+
+    from .app import create_app
+
+    settings = Settings.load()
+    app = create_app(settings)
+
+    def sighup(_signal: int, _frame: object) -> None:
+        loop = getattr(app.state, "loop", None)
+        if loop:
+            async def validate_and_reload() -> None:
+                try:
+                    new = await asyncio.get_running_loop().run_in_executor(app.state.io, Settings.load)
+                    await app.state.reload(new)
+                except Exception:  # noqa: BLE001 - reload must not exit service
+                    logging.getLogger(__name__).error("config_reload_failed")
+            asyncio.run_coroutine_threadsafe(validate_and_reload(), loop)
+            # Signal handler only schedules work; parsing is performed on viska-io.
+
+    signal.signal(signal.SIGHUP, sighup)
+    uvicorn.run(app, host=settings.server["host"], port=settings.server["port"], workers=1, timeout_keep_alive=5, limit_concurrency=64, ws_max_size=1048576, ws_ping_interval=20, ws_ping_timeout=20, ws_per_message_deflate=False, timeout_graceful_shutdown=30, proxy_headers=True, forwarded_allow_ips="127.0.0.1", access_log=False)
+
+
+def doctor() -> None:
+    import platform
+    import socket
+    import subprocess
+
+    checks: dict[str, object] = {"os": platform.platform(), "systemd": shutil.which("systemctl"), "nvidia-smi": shutil.which("nvidia-smi"), "rocm": Path("/dev/kfd").exists(), "ffmpeg": shutil.which("ffmpeg"), "tailscale": shutil.which("tailscale"), "caddy": shutil.which("caddy"), "disk_free_gb": shutil.disk_usage(root_path("/var/lib") if root_path("/var/lib").exists() else Path("/")).free // 10**9}
+    try:
+        config = Settings.load()
+        checks["config"] = "valid"
+        checks["mapped_models"] = {k: installed(v) for k, v in config.languages.items() if v}
+        with socket.socket() as sock:
+            checks["port"] = sock.connect_ex((config.server["host"], config.server["port"])) == 0
+        checks["health"] = httpx.get(f"http://127.0.0.1:{config.server['port']}/health", timeout=2).status_code
+    except Exception as exc:  # noqa: BLE001 - diagnostic boundary
+        checks["config_or_health"] = type(exc).__name__
+    try:
+        import ctranslate2  # type: ignore[import-untyped]
+        checks["ct2_cuda_devices"] = ctranslate2.get_cuda_device_count()
+    except Exception as exc:  # noqa: BLE001 - diagnostic must continue
+        checks["ct2_cuda_devices"] = type(exc).__name__
+    for name, command in (("driver", ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]), ("clock_sync", ["timedatectl", "show", "-p", "NTPSynchronized", "--value"])):
+        if shutil.which(command[0]):
+            try:
+                checks[name] = subprocess.run(command, capture_output=True, text=True, timeout=4, check=True).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                checks[name] = "unavailable"
+    for key, value in checks.items():
+        print(f"{key}: {value}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="viska-server")
+    parser.add_argument("command", choices=["serve", "status", "config", "models", "prompt", "token", "pair", "keys", "update", "doctor", "migrate", "version"])
+    parser.add_argument("action", nargs="?")
+    parser.add_argument("arguments", nargs="*")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        command, action, arguments = args.command, args.action, args.arguments
+        if command == "serve":
+            serve()
+        elif command == "version":
+            print(__version__)
+        elif command == "doctor":
+            doctor()
+        elif command == "migrate":
+            root_required()
+            migrate()
+        elif command == "status":
+            print(asyncio.run(request({"cmd": "status"})))
+            config = Settings.load()
+            print(httpx.get(f"http://127.0.0.1:{config.server['port']}/health", timeout=3).json())
+        elif command == "config":
+            if action == "check":
+                Settings.load()
+                print("config valid")
+            elif action == "show":
+                print(root_path(CONFIG).read_text())
+            elif action == "get" and len(arguments) == 1:
+                section, key = arguments[0].split(".", 1)
+                print(tomlkit.parse(root_path(CONFIG).read_text())[section][key])
+            elif action == "set" and len(arguments) == 2:
+                config_set(*arguments)
+            elif action == "edit":
+                root_required()
+                path = root_path(CONFIG)
+                before = path.read_bytes()
+                edit(path)
+                try:
+                    Settings.load()
+                except Exception:
+                    path.write_bytes(before)
+                    raise
+                reload_service()
+            else:
+                parser.error("invalid config command")
+        elif command == "models":
+            if action == "list":
+                settings = Settings.load()
+                for model_id, spec in catalog().items():
+                    print(f"{model_id}\t{sum(f['size_bytes'] for f in spec['files']) // 1048576}MB\t{'installed' if installed(model_id) else 'missing'}\t{','.join(k for k,v in settings.languages.items() if v == model_id)}")
+            elif action == "install":
+                root_required()
+                for model_id in arguments:
+                    install(model_id)
+            elif action == "remove" and len(arguments) == 1:
+                root_required()
+                settings = Settings.load()
+                if arguments[0] in settings.languages.values() or arguments[0] == settings.memory["home_model"]:
+                    raise ValueError("model is mapped or home")
+                shutil.rmtree(model_path(arguments[0]), ignore_errors=True)
+            elif action == "use" and len(arguments) == 2:
+                root_required()
+                install(arguments[1])
+                config_set(f"languages.{arguments[0]}", arguments[1])
+            elif action == "unuse" and len(arguments) == 1:
+                config_set(f"languages.{arguments[0]}", "")
+            elif action == "home" and len(arguments) == 1:
+                config_set("memory.home_model", "" if arguments[0] == "none" else arguments[0])
+            elif action == "budget" and len(arguments) == 1:
+                config_set("memory.gpu_budget_mb", arguments[0])
+            else:
+                parser.error("invalid models command")
+        elif command == "prompt":
+            lang = arguments[0] if arguments else "sv"
+            path = prompt_file(lang)
+            if action == "show":
+                print(path.read_text() if path.exists() else __import__("json").loads((Path(__file__).parent / "vendor/prompts" / f"{lang}.json").read_text())["intuitive"])
+            elif action == "edit":
+                root_required()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not path.exists():
+                    path.write_text(__import__("json").loads((Path(__file__).parent / "vendor/prompts" / f"{lang}.json").read_text())["intuitive"])
+                edit(path)
+                reload_service()
+            elif action == "reset":
+                root_required()
+                path.unlink(missing_ok=True)
+                reload_service()
+            else:
+                parser.error("invalid prompt command")
+        elif command == "token":
+            root_required()
+            if action == "show":
+                print("WARNING: token is a secret; do not share it except with paired clients.")
+                print(read_secrets().get("VISKA_SERVER_TOKEN", ""))
+            elif action == "rotate":
+                secret_set("VISKA_SERVER_TOKEN", secrets.token_urlsafe(48))
+                print("Token rotated. Clients must re-pair.")
+            else:
+                parser.error("invalid token command")
+        elif command == "pair":
+            root_required()
+            settings = Settings.load()
+            if not settings.server["public_url"]:
+                raise ValueError("server.public_url must be set")
+            link = f"viska-voice://pair?url={quote(settings.server['public_url'], safe='')}&token={quote(settings.token, safe='')}"
+            print(link)
+            import qrcode  # type: ignore[import-untyped]
+            qr = qrcode.QRCode(border=1)
+            qr.add_data(link)
+            qr.make(fit=True)
+            qr.print_ascii(invert=True)
+        elif command == "keys" and action == "set" and len(arguments) == 1 and arguments[0] in ("ollama", "openai"):
+            root_required()
+            secret_set("OLLAMA_API_KEY" if arguments[0] == "ollama" else "OPENAI_COMPAT_API_KEY", getpass.getpass("API key: "))
+        elif command == "update":
+            root_required()
+            if args.check:
+                subprocess.run(["viska-server-updater", "--check"], check=True, timeout=120)
+            else:
+                subprocess.run(["systemctl", "start", "viska-server-update.service"], check=True, timeout=900)
+                subprocess.run(["journalctl", "-fu", "viska-server-update.service", "--no-pager"], timeout=30, check=False)
+        else:
+            parser.error("invalid command")
+        return 0
+    except (ConfigError, ValueError, PermissionError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"viska-server: {exc}", file=sys.stderr)
+        return 78 if isinstance(exc, ConfigError) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
