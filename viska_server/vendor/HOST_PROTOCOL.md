@@ -112,3 +112,31 @@ Both values are percent-encoded (`urllib.parse.quote(value, safe="")`), for exam
 
 ## Privacy
 Server never logs audio or text, or the token: only durations, byte counts, timings and status.
+
+## Extensions in 0.7.2
+
+These fields are additive. Older clients may omit them, and clients must ignore message
+fields or message types they do not recognize.
+
+- `/health` includes `"features":["client_prompt", "progressive"]` when the host allows
+  progressive transcription, or `"features":["client_prompt"]` otherwise. `client_prompt`
+  advertises protocol support, not permission to use custom prompts.
+- WS `start` accepts optional `"prompt":"..."` and `"progressive":true`. WS `end` accepts
+  `"prompt":"..."`, replacing any prompt from `start`. Multipart POST accepts `prompt`.
+  Prompts must be strings of at most 4,000 characters; otherwise `bad_request`. A nonempty
+  client prompt replaces the intuitive system prompt only when `host_allow_client_prompt` is on;
+  the host's own custom prompt is next in priority, then the bundled intuitive prompt. The
+  `<dictation>` frame and response unwrapping always remain in force. A disallowed prompt is
+  ignored, with `client_prompt_ignored` logged (never its content).
+- When proofreading succeeds, the WS result includes `"prompt_source":"client"|"server"|"default"`.
+  JSON multipart responses include it alongside `raw` when proofreading succeeded. `server`
+  means the host user's custom prompt; `default` means the bundled intuitive prompt.
+- Progressive transcription is off by default on both sides. It is granted only when the host
+  enables `host_progressive` and `start` sends `"progressive":true`; `ready` includes
+  `"progressive":true|false`. A granted session can receive
+  `{"type":"partial","seq":1,"text":"all text so far"}` for each completed segment.
+  The client must continue streaming audio, and `result` remains authoritative. Host and
+  local segmentation check VAD every 2 seconds of new audio, cut at a pause of at least
+  600 ms after 15 seconds, and force a cut by 30 seconds. Cuts do not overlap. The tail is
+  transcribed at `end`; a language change at `end` causes the full audio to be transcribed
+  with the new language instead. Cancel discards pending results.
