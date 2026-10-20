@@ -1,0 +1,13 @@
+{
+  "_comment": "Subtitle and outro lines Whisper invents from silence or noise. Each entry is a case-insensitive regular expression that must match a whole first or last segment (trailing punctuation ignored). Keep entries specific: a genuine dictated sentence must not match.",
+  "patterns": [
+    "tack för att (du|ni) (tittade|tittat|lyssnade|lyssnat|såg på)( på (den här|denna) video(n)?)?",
+    "(svensk ?)?textning(:| av| från)? .{0,60}",
+    "svensktextning\\.nu",
+    "undertext(er|ning)? (av|från):? .{0,60}",
+    "(glöm inte att )?prenumerera på (kanalen|min kanal)",
+    "thanks? (you )?for watching( this video)?",
+    "subtitles? (by|from):? .{0,60}",
+    "(transcription|captions?) by .{0,60}"
+  ]
+}
