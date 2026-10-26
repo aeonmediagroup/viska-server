@@ -27,7 +27,7 @@ from .config import Settings, root_path
 from .control import Control
 from .progressive import Segmenter
 from .proofread import ProofreadTimeout, build
-from .scheduler import NotReady, Scheduler
+from .scheduler import NotReady, Resident, Scheduler
 from .sdnotify import notify
 from .stats import Stats
 
@@ -153,6 +153,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         schedule.settings = new
         current = new
         available = ready
+        home = new.memory["home_model"]
+        if home and installed(home) and schedule.models.get(home, Resident()).state != "gpu":
+            schedule.prefetch(home)
         # In-flight proofreading retains its provider until the worker finishes.
         if in_flight_proofs[previous]:
             retired.add(previous)

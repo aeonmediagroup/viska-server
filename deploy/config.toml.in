@@ -27,6 +27,9 @@ auto = ""
 home_model = "@HOME@"
 # Soft GPU memory budget in MiB; zero uses only available memory.
 gpu_budget_mb = @BUDGET@
+# Keep the home model on the GPU. Other models load beside it and the budget
+# only limits them; home is parked in RAM only if the GPU itself is full.
+keep_home_on_gpu = true
 # Device memory always reserved in MiB.
 reserve_mb = 512
 # Minutes before idle non-home models unload.

@@ -38,7 +38,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.2.0** (to tell it apart
+- Python package `viska_server`, distribution `viska-server`, version **0.2.1** (to tell it apart
   from viska_remote 0.1.x). Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
@@ -67,7 +67,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.0","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"features":["client_prompt","progressive"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.1","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"features":["client_prompt","progressive"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -128,8 +128,9 @@ auto = ""                    # model for lang=auto; "" = the model of the first 
 [memory]
 home_model = "kb-whisper-medium-ct2"   # kept on the GPU; "" = none
 gpu_budget_mb = 1500         # 0 = no Viska budget (only real free VRAM counts)
+keep_home_on_gpu = true      # retain home on GPU despite budget when device has room
 reserve_mb = 512             # always left free on the device
-unload_after_minutes = 30    # non-home models idle this long are unloaded
+unload_after_minutes = 30    # non-home models idle this long are parked if RAM permits, else unloaded
 return_home_after_minutes = 10   # restore a parked home model after this long without other languages
 max_parked_models = 1        # models kept in CPU RAM
 
@@ -193,10 +194,13 @@ Inference is serialized: **one inference at a time per GPU** on a dedicated sing
    size × 1.3 + 300 MB for the inference peak.
 2. The budget check is `sum(footprint of GPU models) + need + local_vram_mb ≤ gpu_budget_mb` (skipped when the budget is 0).
    The device check is `nvml free − reserve_mb ≥ need`, and is skipped without NVML.
-3. If either check fails, evict in this order until both pass:
-   - idle non-home GPU models, least recently used first, unloaded fully
-   - the home model, parked to CPU if `max_parked_models` allows, otherwise unloaded
-4. If the checks still fail, return `not_ready` with message `insufficient_gpu_memory`, and log it.
+3. If either check fails, unload idle non-home GPU models least recently used first until both pass.
+   With `keep_home_on_gpu = true` (the default), if only the budget still fails and the home model
+   is on the GPU, keep home resident and load the other language beside it. If the device check
+   fails, park home to CPU if `max_parked_models` allows, otherwise unload it. With
+   `keep_home_on_gpu = false`, park or unload home for a budget failure too, as before.
+4. If admission still fails (the device check must pass even when keeping home), return
+   `not_ready` with message `insufficient_gpu_memory`, and log it.
 5. A model that is larger than the budget on its own is still loaded when the device check passes, and a WARNING is logged once.
    **Owner intent:** the budget is a soft target that triggers parking; it must never refuse the only model.
 
@@ -210,7 +214,7 @@ Inference is serialized: **one inference at a time per GPU** on a dedicated sing
 - If the GPU is busy, the prefetch is queued behind the current jobs. It never pre-empts them.
 
 **Reaper (every 15 s):**
-- Unload non-home models idle longer than `unload_after_minutes`.
+- Park non-home models idle longer than `unload_after_minutes` in CPU RAM if below `max_parked_models`; otherwise unload them. A parked model is restored for its next request.
 - If the home model is parked or unloaded and no non-home job ran for `return_home_after_minutes`, evict the non-home models and restore home.
 - At startup the home model is loaded eagerly, followed by a 1 s warm-up decode.
 

@@ -174,21 +174,32 @@ class Scheduler:
             home = self.settings.memory["home_model"]
             local = self.settings.proofread["local_vram_mb"]
 
-            def fits() -> bool:
-                used = sum((v.footprint or self._footprint(k)) for k, v in self.models.items() if v.state == "gpu" and k != model_id)
+            def device_ok() -> bool:
                 free = self.free_mb()
-                device_ok = free is None or free - self.settings.memory["reserve_mb"] >= need
-                budget_ok = not budget or used + need + local <= budget or (need + local > budget and not used)
-                return bool(device_ok and budget_ok)
+                return free is None or free - self.settings.memory["reserve_mb"] >= need
+
+            def budget_ok() -> bool:
+                used = sum((v.footprint or self._footprint(k)) for k, v in self.models.items() if v.state == "gpu" and k != model_id)
+                return not budget or used + need + local <= budget or (need + local > budget and not used)
+
+            def fits() -> bool:
+                return device_ok() and budget_ok()
 
             for key in sorted((k for k, v in self.models.items() if k not in (home, model_id) and v.state == "gpu" and not v.leases and not any(m == k for _, m, _ in self._waiting)), key=lambda k: self.models[k].last_use):
                 if fits():
                     break
                 await self._evict(key)
-            if not fits() and home != model_id and home in self.models and self.models[home].state == "gpu" and not self.models[home].leases and not any(m == home for _, m, _ in self._waiting):
-                parked = sum(v.state == "cpu_parked" for v in self.models.values())
-                await self._evict(home, park=parked < self.settings.memory["max_parked_models"])
-            if not fits():
+            keep_home = False
+            if not fits() and home != model_id and home in self.models and self.models[home].state == "gpu":
+                if self.settings.memory["keep_home_on_gpu"] and device_ok():
+                    keep_home = True
+                    log.info("budget_exceeded_keep_home model=%s", model_id)
+                elif not self.models[home].leases and not any(m == home for _, m, _ in self._waiting):
+                    if self.settings.memory["keep_home_on_gpu"]:
+                        log.warning("home_parked_gpu_full model=%s", model_id)
+                    parked = sum(v.state == "cpu_parked" for v in self.models.values())
+                    await self._evict(home, park=parked < self.settings.memory["max_parked_models"])
+            if not (device_ok() if keep_home else fits()):
                 log.warning("insufficient_gpu_memory model=%s", model_id)
                 raise NotReady("insufficient_gpu_memory")
             if budget and need + local > budget:
@@ -328,7 +339,8 @@ class Scheduler:
             home = self.settings.memory["home_model"]
             for key, r in list(self.models.items()):
                 if key != home and r.state == "gpu" and not r.leases and not self._waiting and now - r.last_use >= self.settings.memory["unload_after_minutes"] * 60:
-                    await self._evict(key)
+                    parked = sum(v.state == "cpu_parked" for v in self.models.values())
+                    await self._evict(key, park=parked < self.settings.memory["max_parked_models"])
             if home and installed(home) and self.models.get(home, Resident()).state != "gpu" and not self._active and not self._waiting and now - self.last_non_home >= self.settings.memory["return_home_after_minutes"] * 60:
                 for key, r in list(self.models.items()):
                     if key != home and r.state == "gpu" and not r.leases:

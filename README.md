@@ -25,13 +25,14 @@ auto = ""
 [memory]
 home_model = "kb-whisper-medium-ct2"
 gpu_budget_mb = 1500
+keep_home_on_gpu = true
 reserve_mb = 512
 unload_after_minutes = 30
 return_home_after_minutes = 10
 max_parked_models = 1
 ```
 
-This is the reference setup: Swedish KB-Whisper Medium stays at home; English medium.en is loaded when requested, parking or unloading home if memory requires it. The budget is a *soft target*: an otherwise usable model larger than the budget can still run if the device has enough free VRAM after the reserve. Use `sudo viska-server models list`, `sudo viska-server models install ID`, `sudo viska-server models use en ID`, `sudo viska-server models home ID|none`, and `sudo viska-server models budget MB`. Restart is unnecessary after changing settings through the CLI.
+This is the reference setup: Swedish KB-Whisper Medium stays on the GPU and English medium.en loads beside it when the GPU has room, even if they exceed the soft budget together. If the GPU itself is full, home is parked or unloaded to make room. Set `keep_home_on_gpu = false` for the previous budget-based parking behavior. Use `sudo viska-server models list`, `sudo viska-server models install ID`, `sudo viska-server models use en ID`, `sudo viska-server models home ID|none`, and `sudo viska-server models budget MB`. Restart is unnecessary after changing settings through the CLI.
 
 ## Proofreading and prompts
 

@@ -2,6 +2,16 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.1] - 2026-10-26
+
+### Changed
+- The home model stays on the GPU (`memory.keep_home_on_gpu`, on by default). Another language's model loads beside it, and the GPU budget only limits those other models. Home is parked in RAM only when the GPU itself is full.
+- An idle language model is parked in RAM after `unload_after_minutes` instead of being dropped, so it is back on the GPU in under a second (up to `max_parked_models`).
+- A new home model chosen with `viska-server models home` or in the config loads right after `systemctl reload`.
+
+### Fixed
+- Viska Desktop 0.7.4 reads the languages the server serves, so a language added with `viska-server models use` appears in the client without a restart.
+
 ## [0.2.0] - 2026-10-20
 
 ### Added

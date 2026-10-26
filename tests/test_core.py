@@ -115,6 +115,10 @@ def test_config_validation(tmp_path, monkeypatch):
     (path / "secrets.env").write_text(f"VISKA_SERVER_TOKEN={TOKEN}\n")
     (path / "config.toml").write_text("schema = 1\n[server]\nport = 8765\n")
     assert Settings.load().token == TOKEN
+    assert Settings.load().memory["keep_home_on_gpu"] is True
+    (path / "config.toml").write_text('schema = 1\n[memory]\nkeep_home_on_gpu = "false"\n')
+    with pytest.raises(ConfigError, match="memory.keep_home_on_gpu"):
+        Settings.load()
     (path / "config.toml").write_text("schema = 1\n[server]\nport = -1\n")
     with pytest.raises(ConfigError):
         Settings.load()
@@ -122,7 +126,9 @@ def test_config_validation(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_scheduler_park_restore(settings, installed_models):
-    schedule = Scheduler(settings, factory=FakeEngine)
+    from dataclasses import replace
+    config = replace(settings, memory=settings.memory | {"keep_home_on_gpu": False})
+    schedule = Scheduler(config, factory=FakeEngine)
     home = settings.model_for("sv")
     away = settings.model_for("en")
     try:
@@ -233,7 +239,9 @@ async def test_scheduler_fatal_exit_hook(settings, installed_models):
 
 @pytest.mark.asyncio
 async def test_scheduler_active_lease_blocks_eviction(settings, installed_models):
-    schedule = Scheduler(settings, factory=FakeEngine)
+    from dataclasses import replace
+    config = replace(settings, memory=settings.memory | {"keep_home_on_gpu": False})
+    schedule = Scheduler(config, factory=FakeEngine)
     home, away = settings.model_for("sv"), settings.model_for("en")
     try:
         async with schedule.infer(home):
@@ -383,7 +391,7 @@ async def test_budget_evicts_nonhome_lru_before_home(settings, installed_models,
     from dataclasses import replace
     ids = list(__import__("viska_server.catalog", fromlist=["catalog"]).catalog())[:4]
     home, first, second, next_model = ids
-    config = replace(settings, memory=settings.memory | {"home_model": home, "gpu_budget_mb": 0})
+    config = replace(settings, memory=settings.memory | {"home_model": home, "gpu_budget_mb": 0, "keep_home_on_gpu": False})
     unloaded = []
 
     class Tracking(FakeEngine):
@@ -456,7 +464,9 @@ async def test_park_failure_reloads_from_disk(settings, installed_models):
         def restore(self):
             raise RuntimeError("parked state mismatch")
 
-    sched = Scheduler(settings, factory=BrokenPark)
+    from dataclasses import replace
+    config = replace(settings, memory=settings.memory | {"keep_home_on_gpu": False})
+    sched = Scheduler(config, factory=BrokenPark)
     try:
         await sched.ensure(home)
         await sched.ensure(other)
@@ -528,7 +538,7 @@ async def test_session_round_robin_with_six_jobs(settings, installed_models, mon
 async def test_return_home_after_timer(settings, installed_models):
     from dataclasses import replace
     from time import monotonic
-    config = replace(settings, memory=settings.memory | {"return_home_after_minutes": 10, "unload_after_minutes": 100})
+    config = replace(settings, memory=settings.memory | {"return_home_after_minutes": 10, "unload_after_minutes": 100, "keep_home_on_gpu": False})
     sched = Scheduler(config, factory=FakeEngine)
     home, other = config.model_for("sv"), config.model_for("en")
     try:
