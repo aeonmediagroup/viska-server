@@ -76,6 +76,7 @@ def client(settings, installed_models):
 def test_health_and_auth(client):
     data = client.get("/health").json()
     assert (data["product"], data["version"], data["ready"]) == ("viska-server", __version__, True)
+    assert data["max_audio_seconds"] == 600
     assert client.get("/v1/models").status_code == 401
     assert client.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
     for _ in range(11):
@@ -86,7 +87,7 @@ def test_health_and_auth(client):
 def test_ws_messages(client):
     with client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
         ws.send_json({"type": "start", "lang": "sv", "proofread": "intuitive", "prompt": "custom"})
-        assert ws.receive_json() == {"type": "ready", "progressive": False}
+        assert ws.receive_json() == {"type": "ready", "progressive": False, "max_audio_seconds": 600}
         ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
         ws.send_json({"type": "end"})
         result = ws.receive_json()
@@ -311,7 +312,7 @@ def test_progressive_lang_override_retranscribes_whole(monkeypatch, settings, in
         client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws,
     ):
             ws.send_json({"type": "start", "lang": "sv", "progressive": True})
-            assert ws.receive_json() == {"type": "ready", "progressive": True}
+            assert ws.receive_json() == {"type": "ready", "progressive": True, "max_audio_seconds": 600}
             ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
             ws.send_json({"type": "end", "lang": "en"})
             result = ws.receive_json()
@@ -733,3 +734,15 @@ def test_proofread_has_wall_clock_deadline(settings, installed_models, monkeypat
         assert result["warning"] == "proofread_timeout" and not result["proofread_applied"]
         assert elapsed < 1.35
     assert finished.is_set()
+
+
+def test_short_audio_limit_is_reported(settings, installed_models):
+    from dataclasses import replace
+    config = replace(settings, limits=settings.limits | {"max_audio_seconds": 1})
+    with TestClient(create_app(config, Scheduler(config, factory=FakeEngine), FakeProvider(), control_socket=False)) as client:
+        assert client.get("/health").json()["max_audio_seconds"] == 1
+        with client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
+            ws.send_json({"type": "start", "lang": "sv"})
+            assert ws.receive_json()["max_audio_seconds"] == 1
+            ws.send_bytes(bytes(32002))
+            assert ws.receive_json() == {"type": "error", "code": "too_long", "message": "audio exceeds limit", "max_audio_seconds": 1}

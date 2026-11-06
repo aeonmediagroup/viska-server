@@ -247,7 +247,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             install_profile = ""
         if device == "cuda" and (current.device == "rocm" or "ACCEL=rocm" in install_profile.splitlines()):
             device = "rocm"
-        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "features": ["client_prompt"] + (["progressive"] if current.server["progressive"] else [])}
+        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": ["client_prompt"] + (["progressive"] if current.server["progressive"] else [])}
         if not available:
             result["proofread_reason"] = "disabled" if not current.proofread["enabled"] else "no_api_key" if current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key else "unreachable"
         return result
@@ -280,9 +280,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             return
         await ws.accept()
 
-        async def error(code: str, message: str) -> None:
+        async def error(code: str, message: str, **extra: Any) -> None:
             stats.errors_total += 1
-            await ws.send_json({"type": "error", "code": code, "message": message})
+            await ws.send_json({"type": "error", "code": code, "message": message, **extra})
             await ws.close(code=1000)
 
         if control.draining or active >= current.server["max_sessions"]:
@@ -323,7 +323,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                         return
                     buf.extend(frame)
                     if len(buf) > config.max_audio_seconds * SAMPLE_RATE * 2:
-                        await error("too_long", "audio exceeds limit")
+                        await error("too_long", "audio exceeds limit", max_audio_seconds=config.max_audio_seconds)
                         return
                     if granted and segmenter:
                         progressive_pending.extend(frame)
@@ -372,7 +372,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                         started = True
                         granted = bool(data.get("progressive") is True and config.server["progressive"])
                         schedule.prefetch(model_id)
-                        await ws.send_json({"type": "ready", "progressive": granted})
+                        await ws.send_json({"type": "ready", "progressive": granted, "max_audio_seconds": config.max_audio_seconds})
                     elif kind == "cancel":
                         progressive_cancel.set()
                         progressive_backlog.clear()

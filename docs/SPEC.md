@@ -38,7 +38,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.2.1** (to tell it apart
+- Python package `viska_server`, distribution `viska-server`, version **0.2.2** (to tell it apart
   from viska_remote 0.1.x). Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
@@ -67,7 +67,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.1","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"features":["client_prompt","progressive"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.2","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt","progressive"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -78,6 +78,8 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 - **`WS /v1/dictate`**: as in the protocol.
   - `start` accepts optional `prompt` (string, ≤ `max_prompt_chars`) and `progressive` (bool).
   - `end` accepts optional `prompt` (it overrides the value from `start`).
+  - `ready` and the `too_long` WebSocket error include `"max_audio_seconds": int`, the configured host audio-length limit in seconds. Clients should treat this field as optional for compatibility with older hosts.
+  - `/health` also includes this public limit; clients should treat it as optional.
   - The `ready` reply adds `"progressive": true|false`, meaning granted only when both the client asked and the config allows it.
   - The server may send `{"type":"partial","seq":n,"text":"<all text so far>"}` only to clients that were granted progressive.
   - The `result` adds `"prompt_source": "client"|"server"|"default"` when proofreading ran.

@@ -2,6 +2,11 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.2] - 2026-11-06
+
+### Added
+- Clients receive the host audio-length limit in `ready`, `too_long` and `/health`.
+
 ## [0.2.1] - 2026-10-26
 
 ### Changed
