@@ -133,3 +133,27 @@ def test_window_manual_override_and_force(rig, monkeypatch):
 def test_window_midnight():
     assert updater.in_window('23:00-02:00', datetime(2026, 10, 20, 1, 0))
     assert not updater.in_window('23:00-02:00', datetime(2026, 10, 20, 12, 0))
+
+
+def test_health_uses_configured_address_and_port(rig):
+    _root, _data, _events, _client, _current, _config = rig
+    seen = []
+    class HealthClient:
+        def get(self, url, **kwargs):
+            seen.append(url)
+            return httpx.Response(200, json={"ready": True})
+    assert updater.healthy(HealthClient(), {"server": {"host": "127.0.0.2", "port": 9876}}, timeout=0)
+    assert seen == ["http://127.0.0.2:9876/health"]
+
+
+def test_manual_marker_bypasses_timer_restrictions(rig, monkeypatch):
+    root, _data, events, client, current, config = rig
+    monkeypatch.setenv("VISKA_UPDATE_TRIGGER", "timer")
+    config.write_text(config.read_text().replace('mode = "auto"', 'mode = "off"'))
+    marker = root / "run/viska-server-update.manual"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    assert updater.update(client=client, now=datetime(2026, 10, 20, 12, 0)) == 0
+    assert current.resolve().name == "0.3.0"
+    assert not marker.exists()
+    assert ("control", "drain") in events

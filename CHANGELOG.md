@@ -2,6 +2,18 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.3] - 2026-11-10
+
+### Changed
+- Proofreading deadlines now scale with dictated text length, up to a configurable maximum.
+- Progressive transcription stops segmenting when its queue fills, without dropping audio.
+- The installer supports explicit CPU selection and detects NVIDIA hardware without lspci.
+
+### Fixed
+- Manual updates bypass timer restrictions, and health checks use the configured address.
+- Upload decoding is bounded, and disconnected progressive jobs release their scheduler lease.
+- Model listing shows effective language mappings; installations without a public URL finish without pairing.
+
 ## [0.2.2] - 2026-11-06
 
 ### Added

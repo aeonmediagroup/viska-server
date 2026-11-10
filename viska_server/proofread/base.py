@@ -27,14 +27,14 @@ class Provider:
     def probe(self) -> bool:
         return True
 
-    def request(self, messages: list[dict[str, str]]) -> str:
+    def request(self, messages: list[dict[str, str]], timeout: float | None = None) -> str:
         raise NotImplementedError
 
-    def proofread(self, text: str, language: str, client_prompt: str | None = None, allow_client: bool = True) -> tuple[str, str]:
+    def proofread(self, text: str, language: str, client_prompt: str | None = None, allow_client: bool = True, timeout: float | None = None) -> tuple[str, str]:
         system, source = prompt(language, client_prompt, allow_client)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": wrap_dictation(text)}]
         try:
-            cleaned = unwrap_dictation(self.request(messages))
+            cleaned = unwrap_dictation(self.request(messages, timeout))
         except httpx.TimeoutException as exc:
             raise ProofreadTimeout() from exc
         except httpx.HTTPError as exc:

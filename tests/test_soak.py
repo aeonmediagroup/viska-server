@@ -21,7 +21,7 @@ def test_soak(monkeypatch):
     monkeypatch.setattr("viska_server.scheduler.installed", lambda _key: True)
     config = Settings(token=TOKEN)
     schedule = Scheduler(config, factory=FakeEngine)
-    monkeypatch.setattr("viska_server.app.decode_audio", lambda data: np.zeros(160, dtype=np.float32))
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda data, limit: np.zeros(160, dtype=np.float32))
     with TestClient(create_app(config, schedule, FakeProvider(), control_socket=False)) as client:
         headers = {"Authorization": f"Bearer {TOKEN}"}
         audio = np.zeros(160, dtype="<i2").tobytes()

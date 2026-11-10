@@ -43,11 +43,52 @@ def language(value: Any) -> str | None:
     return value.split("-")[0].lower()
 
 
-def decode_audio(data: bytes) -> np.ndarray:
-    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=False)
-    if result.returncode:
-        raise ValueError("undecodable audio")
-    return np.frombuffer(result.stdout[:len(result.stdout) // 4 * 4], dtype="<f4").copy()
+class AudioTooLong(ValueError):
+    pass
+
+
+def decode_audio(data: bytes, max_seconds: int = 600) -> np.ndarray:
+    # ffmpeg stops decoding after one extra second; stop consuming PCM at the actual limit.
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-t", str(max_seconds + 1), "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    from threading import Thread
+
+    def feed() -> None:
+        try:
+            assert process.stdin is not None
+            process.stdin.write(data)
+            process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+    writer = Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        assert process.stdout is not None
+        limit = max_seconds * SAMPLE_RATE * 4
+        pcm = bytearray()
+        deadline = time.monotonic() + 120
+        import select
+        while len(pcm) <= limit:
+            if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise subprocess.TimeoutExpired(command, 120)
+            chunk = process.stdout.read1(min(65536, limit + 4 - len(pcm)))
+            if not chunk:
+                break
+            pcm.extend(chunk)
+        if len(pcm) > limit:
+            raise AudioTooLong("audio exceeds limit")
+        process.stdout.close()
+        if process.wait(timeout=max(0, deadline - time.monotonic())):
+            raise ValueError("undecodable audio")
+        return np.frombuffer(pcm[:len(pcm) // 4 * 4], dtype="<f4").copy()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        writer.join(timeout=1)
+        if process.stdout is not None:
+            process.stdout.close()
 
 
 def create_app(settings: Settings, scheduler: Scheduler | None = None, provider: Any = None, control_socket: bool = True) -> FastAPI:
@@ -64,6 +105,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     in_flight_proofs: dict[Any, int] = defaultdict(int)
     retired: set[Any] = set()
     segment_tasks: set[asyncio.Task[Any]] = set()
+    reload_lock = asyncio.Lock()
     tasks: list[asyncio.Task[Any]] = []
 
     async def refresh() -> None:
@@ -141,26 +183,32 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
 
     async def reload(new: Settings) -> None:
         nonlocal current, proof, available
-        new_provider = build(new)
-        previous = proof
-        ready = False
-        if new.proofread["enabled"]:
+        async with reload_lock:
+            new_provider = build(new)
+            ready = False
             try:
-                ready = bool(await asyncio.get_running_loop().run_in_executor(io, new_provider.probe))
-            except Exception:  # noqa: BLE001 - optional provider failure is not fatal
-                log.warning("proofread_probe_failed")
-        proof = new_provider
-        schedule.settings = new
-        current = new
-        available = ready
-        home = new.memory["home_model"]
-        if home and installed(home) and schedule.models.get(home, Resident()).state != "gpu":
-            schedule.prefetch(home)
-        # In-flight proofreading retains its provider until the worker finishes.
-        if in_flight_proofs[previous]:
-            retired.add(previous)
-        else:
-            previous.close()
+                if new.proofread["enabled"]:
+                    try:
+                        ready = bool(await asyncio.get_running_loop().run_in_executor(io, new_provider.probe))
+                    except Exception:  # noqa: BLE001 - optional provider failure is not fatal
+                        log.warning("proofread_probe_failed")
+                async with schedule._lock:
+                    previous = proof
+                    schedule.settings = new
+                    current = new
+                    proof = new_provider
+                    available = ready
+                home = new.memory["home_model"]
+                if home and installed(home) and schedule.models.get(home, Resident()).state != "gpu":
+                    schedule.prefetch(home)
+                if in_flight_proofs[previous]:
+                    retired.add(previous)
+                else:
+                    previous.close()
+            except BaseException:
+                if proof is not new_provider:
+                    new_provider.close()
+                raise
 
     app.state.reload = reload
     app.state.control = control
@@ -168,7 +216,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     app.state.io = io
 
     def peer_ip(peer: str | None, forwarded: str | None) -> str:
-        return forwarded.split(",", 1)[0].strip() if peer == "127.0.0.1" and forwarded else peer or "unknown"
+        # One trusted local proxy appends the rightmost address; earlier values are client-controlled.
+        return forwarded.rsplit(",", 1)[-1].strip() if peer == "127.0.0.1" and forwarded else peer or "unknown"
 
     def authorized(candidate: str | None, peer: str, limit: int) -> tuple[bool, bool]:
         now = time.monotonic()
@@ -197,7 +246,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             retired.remove(chosen_provider)
             chosen_provider.close()
 
-    async def pipeline(audio: np.ndarray, lang: str | None, mode: str, prompt: str | None, config: Settings, session: object | None, raw: str | None = None, model_id: str | None = None) -> dict[str, Any]:
+    async def pipeline(audio: np.ndarray, lang: str | None, mode: str, prompt: str | None, config: Settings, session: object | None, raw: str | None = None, model_id: str | None = None, chosen_provider: Any = None, proof_available: bool | None = None) -> dict[str, Any]:
         start = time.monotonic()
         ms = len(audio) * 1000 // SAMPLE_RATE
         asr_ms = 0
@@ -212,19 +261,22 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         text, warning, source = raw, None, None
         proof_ms = 0
         if mode == "intuitive" and raw:
-            if not available:
+            if not (available if proof_available is None else proof_available):
                 warning = "proofread_unavailable"
             else:
                 if prompt and not config.proofread["allow_client_prompt"]:
                     log.info("client_prompt_ignored")
                 t = time.monotonic()
-                chosen_provider = proof
+                chosen_provider = chosen_provider or proof
                 in_flight_proofs[chosen_provider] += 1
                 worker = None
+                effective = min(config.proofread["max_timeout_seconds"], config.proofread["timeout_seconds"] + len(raw) / 60.0)
                 try:
-                    worker = asyncio.get_running_loop().run_in_executor(io, chosen_provider.proofread, raw, lang or "sv", prompt, config.proofread["allow_client_prompt"])
+                    worker = asyncio.get_running_loop().run_in_executor(io, chosen_provider.proofread, raw, lang or "sv", prompt, config.proofread["allow_client_prompt"], effective)
                     worker.add_done_callback(lambda _: release_provider(chosen_provider))
-                    text, source = await asyncio.wait_for(asyncio.shield(worker), config.proofread["timeout_seconds"] + 1.0)
+                    # The provider's own HTTP timeout is `effective`, so its thread ends about
+                    # now; the extra second lets that timeout win and release the worker.
+                    text, source = await asyncio.wait_for(asyncio.shield(worker), effective + 1.0)
                 except (ProofreadTimeout, asyncio.TimeoutError):
                     warning = "proofread_timeout"
                 except Exception:  # noqa: BLE001 - provider must not abort dictation
@@ -292,6 +344,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         control.sessions += 1
         stats.sessions_total += 1
         config = current
+        session_provider, session_proof_available = proof, available
+        in_flight_proofs[session_provider] += 1
         buf = bytearray()
         begun = time.monotonic()
         lang: str | None = None
@@ -307,6 +361,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         progressive_job: asyncio.Task[Any] | None = None
         progressive_backlog: deque[tuple[np.ndarray, bool]] = deque()
         progressive_cancel = asyncio.Event()
+        progressive_saturated = False
         try:
             while True:
                 try:
@@ -325,12 +380,18 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                     if len(buf) > config.max_audio_seconds * SAMPLE_RATE * 2:
                         await error("too_long", "audio exceeds limit", max_audio_seconds=config.max_audio_seconds)
                         return
-                    if granted and segmenter:
+                    if granted and segmenter and not progressive_saturated:
                         progressive_pending.extend(frame)
                         if len(progressive_pending) < 2 * SAMPLE_RATE * 2:
                             continue
-                        progressive_backlog.extend(await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending)))
+                        segments = await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending))
                         progressive_pending.clear()
+                        if len(progressive_backlog) + len(segments) > 8:
+                            progressive_saturated = True
+                            progressive_backlog.clear()
+                            progressive_cancel.set()
+                        else:
+                            progressive_backlog.extend(segments)
                         if progressive_job is not None and progressive_job.done():
                             progressive_job.result()
                             progressive_job = None
@@ -402,7 +463,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                             raise ValueError("invalid prompt")
                         audio = pcm16_to_float32(buf)
                         raw = None
-                        if granted and segmenter and end_lang == lang:
+                        if granted and segmenter and end_lang == lang and not progressive_saturated:
                             if progressive_pending:
                                 for segment, reset in await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending)):
                                     await progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel)
@@ -410,7 +471,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                             if len(tail) >= 0.3 * SAMPLE_RATE:
                                 processed.append(await schedule.transcribe(start_model, tail, lang, session, " ".join(processed)[-200:]))
                             raw = " ".join(part for part in processed if part).strip()
-                        result = await pipeline(audio, end_lang, mode, end_prompt, config, session, raw, start_model if end_lang == lang else None)
+                        result = await pipeline(audio, end_lang, mode, end_prompt, config, session, raw, start_model if end_lang == lang else None, session_provider, session_proof_available)
                         await ws.send_json({"type": "result", **result})
                         await ws.close(code=1000)
                         return
@@ -434,8 +495,14 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         finally:
             progressive_cancel.set()
             progressive_backlog.clear()
-            control.sessions -= 1
-            active -= 1
+            try:
+                if progressive_job is not None:
+                    progressive_job.cancel()
+                    await asyncio.gather(progressive_job, return_exceptions=True)
+            finally:
+                release_provider(session_provider)
+                control.sessions -= 1
+                active -= 1
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request) -> Response:
@@ -458,6 +525,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         uploads += 1
         control.sessions += 1
         stats.sessions_total += 1
+        upload_provider, upload_proof_available = proof, available
+        in_flight_proofs[upload_provider] += 1
         try:
             body = bytearray()
             async for chunk in request.stream():
@@ -505,10 +574,10 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             finally:
                 await form.close()
             try:
-                audio = await asyncio.get_running_loop().run_in_executor(io, decode_audio, data)
-                if len(audio) > config.max_audio_seconds * SAMPLE_RATE:
-                    return JSONResponse({"error": "too_long"}, status_code=413)
-                result = await pipeline(audio, lang, proofread, prompt, config, object(), model_id=model or None)
+                audio = await asyncio.get_running_loop().run_in_executor(io, decode_audio, data, config.max_audio_seconds)
+                result = await pipeline(audio, lang, proofread, prompt, config, object(), model_id=model or None, chosen_provider=upload_provider, proof_available=upload_proof_available)
+            except AudioTooLong:
+                return JSONResponse({"error": "too_long"}, status_code=413)
             except ValueError:
                 return JSONResponse({"error": "bad_request"}, status_code=400)
             except NotReady:
@@ -516,6 +585,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             except (OSError, subprocess.TimeoutExpired):
                 return JSONResponse({"error": "internal"}, status_code=500)
         finally:
+            release_provider(upload_provider)
             uploads -= 1
             control.sessions -= 1
         if response_format == "text":

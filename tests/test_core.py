@@ -45,7 +45,7 @@ class FakeProvider:
     def probe(self):
         return True
 
-    def proofread(self, text, language, client_prompt, allow_client):
+    def proofread(self, text, language, client_prompt, allow_client, timeout=None):
         self.calls.append((text, language, client_prompt))
         return "Corrected", "client" if client_prompt else "default"
 
@@ -291,14 +291,14 @@ def test_cli_pair_outputs_encoded_link(tmp_path, monkeypatch, capsys):
 
 
 def test_http_upload_and_prompt(client, monkeypatch):
-    monkeypatch.setattr("viska_server.app.decode_audio", lambda _: np.zeros(16000, dtype=np.float32))
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: np.zeros(16000, dtype=np.float32))
     response = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"test", "audio/wav")}, data={"language": "sv", "proofread": "intuitive", "prompt": "follow style"})
     assert response.json() == {"text": "Corrected", "raw": "words 16000"}
     assert client.fake.calls[-1][-1] == "follow style"
 
 
 def test_http_upload_size_enforced(client, monkeypatch):
-    monkeypatch.setattr("viska_server.app.decode_audio", lambda _: np.zeros(16000, dtype=np.float32))
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: np.zeros(16000, dtype=np.float32))
     response = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"x" * 400, "audio/wav")}, data={"prompt": "x" * 4001})
     assert response.status_code == 400
 
@@ -376,7 +376,7 @@ async def test_upload_chunked_body_limit(settings, installed_models):
 
 
 def test_upload_content_length_rejected_without_decode(client, monkeypatch):
-    monkeypatch.setattr("viska_server.app.decode_audio", lambda _: pytest.fail("decode must not run"))
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: pytest.fail("decode must not run"))
     from dataclasses import replace
     swapped = replace(client.app.state.scheduler.settings, limits=client.app.state.scheduler.settings.limits | {"max_upload_mb": 1})
     import viska_server.app as module
@@ -716,7 +716,7 @@ def test_proofread_has_wall_clock_deadline(settings, installed_models, monkeypat
     finished = __import__("threading").Event()
 
     class Slow(FakeProvider):
-        def proofread(self, text, language, client_prompt, allow_client):
+        def proofread(self, text, language, client_prompt, allow_client, timeout=None):
             time.sleep(1.4)
             finished.set()
             return "late", "default"
@@ -746,3 +746,145 @@ def test_short_audio_limit_is_reported(settings, installed_models):
             assert ws.receive_json()["max_audio_seconds"] == 1
             ws.send_bytes(bytes(32002))
             assert ws.receive_json() == {"type": "error", "code": "too_long", "message": "audio exceeds limit", "max_audio_seconds": 1}
+
+
+def test_proofread_deadline_scales_with_text(settings, installed_models):
+    import time
+    from dataclasses import replace
+
+    config = replace(settings, proofread=settings.proofread | {"timeout_seconds": 0.05, "max_timeout_seconds": 2.0})
+
+    class Slow(FakeProvider):
+        def proofread(self, text, language, client_prompt, allow_client, timeout=None):
+            self.calls.append(timeout)
+            time.sleep(0.15)
+            return "Corrected", "default"
+
+    provider = Slow()
+    with TestClient(create_app(config, Scheduler(config, factory=FakeEngine), provider, control_socket=False)) as http:
+        with http.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
+            ws.send_json({"type": "start", "proofread": "intuitive"})
+            ws.receive_json()
+            ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
+            ws.send_json({"type": "end"})
+            result = ws.receive_json()
+            assert result["warning"] is None
+        assert provider.calls == [pytest.approx(0.05 + len(result["raw"]) / 60)]
+    assert min(0.1, 0.05 + 600 / 60) == 0.1
+
+
+def test_upload_pcm_limit(settings, installed_models):
+    import io
+    import wave
+    from dataclasses import replace
+
+    config = replace(settings, limits=settings.limits | {"max_audio_seconds": 1})
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wave_file:
+        wave_file.setnchannels(1)
+        wave_file.setsampwidth(2)
+        wave_file.setframerate(16000)
+        wave_file.writeframes(bytes(32000 * 2))
+    with TestClient(create_app(config, Scheduler(config, factory=FakeEngine), FakeProvider(), control_socket=False)) as http:
+        response = http.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("test.wav", output.getvalue(), "audio/wav")})
+        assert response.status_code == 413
+        assert response.json() == {"error": "too_long"}
+
+
+def test_proxy_uses_last_forwarded_address(settings, installed_models):
+    from starlette.requests import Request
+    config = settings
+    app = create_app(config, Scheduler(config, factory=FakeEngine), FakeProvider(), control_socket=False)
+    with TestClient(app) as http:
+        endpoint = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/v1/models")
+        headers = [(b"x-forwarded-for", b"1.2.3.4, 9.9.9.9"), (b"authorization", b"Bearer invalid")]
+        for peer in ("127.0.0.1", "8.8.8.8"):
+            scope = {"type": "http", "method": "GET", "path": "/v1/models", "headers": headers, "client": (peer, 1234)}
+            http.portal.call(endpoint, Request(scope))
+        # Throttle keys are accessible through repeated requests from the same forged peer.
+        for _ in range(11):
+            scope = {"type": "http", "method": "GET", "path": "/v1/models", "headers": headers, "client": ("127.0.0.1", 1234)}
+            response = http.portal.call(endpoint, Request(scope))
+        assert response.status_code == 429
+        scope["client"] = ("8.8.8.8", 1234)
+        assert http.portal.call(endpoint, Request(scope)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_failed_model_load_unloads_partial_engine(settings, installed_models, monkeypatch):
+    from unittest.mock import patch
+
+    from viska_server.scheduler import Resident
+
+    class Broken(FakeEngine):
+        def restore(self):
+            raise RuntimeError("restore failed")
+
+        def unload(self):
+            self.loaded = False
+            raise RuntimeError("unload failed")
+
+    schedule = Scheduler(settings, factory=FakeEngine)
+    model = settings.model_for("sv")
+    engine = Broken("", "cpu", "int8", 0)
+    schedule.models[model] = Resident(engine=engine, state="cpu_parked")
+    with patch.object(schedule, "_fatal"), pytest.raises(NotReady, match="model load failed"):
+        await schedule.ensure(model)
+    assert not engine.loaded
+    assert schedule.models[model].engine is None
+    schedule.close()
+
+
+def test_cli_update_check_and_effective_models(settings, monkeypatch, capsys):
+    from subprocess import CompletedProcess
+    from unittest.mock import patch
+
+    from viska_server import cli
+    monkeypatch.setattr(cli, "root_required", lambda: None)
+    with patch.object(cli.subprocess, "run", return_value=CompletedProcess([], 10, "Update available: 0.2.3\n", "")):
+        assert cli.main(["update", "--check"]) == 0
+    assert "Update available: 0.2.3" in capsys.readouterr().out
+    with patch.object(cli, "Settings") as mock_settings, patch.object(cli, "installed", return_value=True):
+        mock_settings.load.return_value = settings
+        assert cli.main(["models", "list"]) == 0
+    output = capsys.readouterr().out
+    assert "auto: kb-whisper-medium-ct2\tinstalled\thome" in output
+
+
+def test_proofread_timeout_keeps_the_provider_usable(settings, installed_models):
+    """A timed-out proofread must not close the shared HTTP client (0.2.3 review)."""
+    import time
+    from dataclasses import replace
+
+    import httpx
+
+    from viska_server.proofread.base import Provider
+
+    config = replace(settings, proofread=settings.proofread | {"timeout_seconds": 0.05, "max_timeout_seconds": 0.05})
+
+    class FlakyProvider(Provider):
+        def __init__(self):
+            super().__init__("m", 0.05)
+            self.attempts = 0
+
+        def request(self, messages, timeout=None):
+            self.attempts += 1
+            if self.attempts == 1:
+                time.sleep(0.05)
+                raise httpx.ReadTimeout("slow")
+            assert not self.client.is_closed
+            return "Corrected."
+
+    provider = FlakyProvider()
+    with TestClient(create_app(config, Scheduler(config, factory=FakeEngine), provider, control_socket=False)) as http:
+        results = []
+        for _ in range(2):
+            with http.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
+                ws.send_json({"type": "start", "proofread": "intuitive"})
+                ws.receive_json()
+                ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
+                ws.send_json({"type": "end"})
+                results.append(ws.receive_json())
+        assert results[0]["warning"] == "proofread_timeout"
+        assert results[1]["proofread_applied"] is True and results[1]["warning"] is None
+        assert not provider.client.is_closed

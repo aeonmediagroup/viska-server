@@ -38,7 +38,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.2.2** (to tell it apart
+- Python package `viska_server`, distribution `viska-server`, version **0.2.3** (to tell it apart
   from viska_remote 0.1.x). Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
@@ -67,7 +67,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.2","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt","progressive"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.3","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt","progressive"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -86,7 +86,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - New error code? **No.** Too many sessions → `not_ready` with message `busy`, because unknown codes would confuse old clients.
 - **`POST /v1/audio/transcriptions`**: adds an optional form field `prompt`.
   - Size is enforced on bytes actually streamed: `max_upload_mb`, default 64 → 413 `too_long`.
-  - The upload is decoded by an ffmpeg pipe; nothing is written to disk.
+  - The upload is decoded by an ffmpeg pipe with decoding capped at `max_audio_seconds + 1` and PCM reading capped at `max_audio_seconds`; nothing is written to disk.
 - **Client prompt semantics:** the prompt replaces the system prompt for the intuitive level. The server
   still adds the `<dictation>` frame and the unwrapping, so a client prompt can never disable the
   data framing.
@@ -97,7 +97,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - The token `VISKA_SERVER_TOKEN` is ≥ 32 characters and compared with `hmac.compare_digest`.
   - The `Authorization: Bearer` header is preferred; `?token=` is still accepted for WebSockets and masked in all logs.
   - Brute-force throttle: more than 10 auth failures per minute per client IP → 429 (WS: close 4429) for 60 s.
-  - Client IP comes from `X-Forwarded-For` only when the peer is 127.0.0.1 (Caddy or Tailscale serve). Use uvicorn `forwarded_allow_ips="127.0.0.1"`.
+  - Client IP comes from `X-Forwarded-For` only when the peer is 127.0.0.1 (Caddy or Tailscale serve). The last address in the header is used: a single trusted local proxy (Caddy or tailscale serve) must append it. Other peers cannot supply the client IP. Use uvicorn `forwarded_allow_ips="127.0.0.1"`.
 - **Limits:**
   - WS binary frames ≤ 1 MiB (uvicorn `ws_max_size=1048576`); text messages ≤ 32 KiB
   - 600 s audio (`too_long`); absolute session deadline 660 s; idle 30 s
@@ -146,7 +146,8 @@ enabled = true
 provider = "ollama_cloud"    # ollama_cloud | ollama_local | openai_compatible
 model = ""                   # "" = provider default (ollama_cloud: deepseek-v4.1-flash:1017, ollama_local: gemma4)
 base_url = ""                # ollama_local default http://127.0.0.1:11434; required for openai_compatible
-timeout_seconds = 4.0
+timeout_seconds = 8.0
+max_timeout_seconds = 120.0
 allow_client_prompt = true
 max_prompt_chars = 4000
 local_vram_mb = 0            # VRAM a local LLM on the same GPU uses; counted against gpu_budget_mb
@@ -254,12 +255,12 @@ Progressive transcription is granted only when `[server] progressive = true` and
 **Other rules:**
 - **cancel / disconnect:** drop queued jobs; ignore the result of a job that is already running.
 - Proofreading runs once, on the joined text.
-- Never more than one in-flight segment job per session.
+- Never more than one in-flight segment job per session. The backlog is capped at eight segments; on saturation further segmentation stops and the complete original audio is transcribed at `end`.
 
 ## 8. Proofreading providers
 
 - **Common:**
-  - One `httpx.Client` per provider configuration is reused and rebuilt only on config reload. The per-request timeout is `timeout_seconds` (connect ≤ 3 s), so a worker thread always finishes.
+  - One `httpx.Client` per provider configuration is reused and rebuilt only on config reload. Each request uses `min(max_timeout_seconds, timeout_seconds + len(raw_text) / 60.0)` (connect ≤ 3 s); when the deadline expires the outstanding provider transport is closed.
   - Calls run on an `viska-io` executor with 4 workers.
   - `/health` reads a cached availability that a background task refreshes every 30 s and after reload. The check: key present, plus a cheap reachability probe (local `GET /api/version`; cloud: none, a key is enough).
 - **`ollama_cloud`:**
@@ -332,7 +333,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 - **Flags:**
   - `--yes` (non-interactive defaults)
   - `--expose tailscale|caddy|none`, `--domain DOMAIN` (implies caddy), `--public-port N` (tailscale: 443|8443|10000, default 443)
-  - `--accel auto|cuda|rocm|cpu`
+  - `--accel auto|cuda|rocm|cpu`, `--cpu` (explicit CPU override)
   - `--languages sv,en`, `--model LANG=ID` (repeatable), `--home ID|none`, `--budget MB`
   - `--wheel PATH` (local/offline install)
   - `--manifest-url URL`
@@ -342,7 +343,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 - **Steps:**
   1. Preflight: root, systemd, Ubuntu/Debian, arch x86_64, Python ≥ 3.10 with venv (`apt-get install -y python3-venv` if missing), free disk ≥ 10 GB in `/opt` and `/var/lib`, `ffmpeg` (apt).
   2. Accelerator detection:
-     - `nvidia-smi` works → cuda. No driver but an NVIDIA PCI device → print the exact driver install advice (`ubuntu-drivers install`) and stop.
+     - `nvidia-smi` works → cuda. No driver but an NVIDIA PCI device (detected via lspci or PCI sysfs) → print the exact driver install advice (`ubuntu-drivers install`) and stop.
      - `/dev/kfd` and `rocminfo` → rocm (experimental).
      - Otherwise cpu after a confirmation.
   3. Create the user and directories (§2).
@@ -364,7 +365,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
        - a log filter that deletes the `token` query
 
        Open ufw 80/443 if ufw is active, and reload Caddy.
-  10. Print a summary and run `viska-server pair`, showing the QR code and link.
+  10. Print a summary and run `viska-server pair` when `public_url` is configured; otherwise print the local address and instructions to set an address before pairing.
   11. Write install.env and enable the update timer.
 
 **Units (`deploy/systemd/`):**
@@ -380,7 +381,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 - `viska-server-update.timer`: `OnCalendar=*-*-* 03:30`, `RandomizedDelaySec=45min`, `Persistent=true`.
 
 **Updater** (`viska_server/updater.py`, run as root by the oneshot; uses only the stdlib, `cryptography` and `httpx`):
-1. Take `flock /run/viska-server-update.lock`. Read `[updates]`; with `mode=off` (unless started manually) the updater exits.
+1. Take `flock /run/viska-server-update.lock`. Read `[updates]`; with `mode=off` (unless started manually, indicated by `/run/viska-server-update.manual` consumed once) the updater exits.
 2. Fetch the manifest JSON and `manifest.json.sig`, with timeouts and a 64 KiB cap. Verify Ed25519 against `viska_server/keys/release-ed25519.pub` from the **current** release, which is root-owned.
    - Manifest fields: `{"product":"viska-server","seq":int,"version":"x.y.z","released":"ISO","wheel":{"url":"https://getviska.app/downloads/...whl","sha256":"…","size":int},"min_python":"3.10","notes":"…"}`
    - Refuse when `product` is wrong, when `seq` ≤ the stored seq (downgrade protection), or when the version is in `bad_versions`.
@@ -388,7 +389,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 4. Download the wheel (≤ 200 MB) and check size and sha256. Build `/opt/viska-server/releases/<v>.tmp`, install the wheel with the extras from install.env, and rename the directory to `<v>`.
 5. Send `drain` (timeout 600 s); if active sessions remain, `resume` and exit, so the next run retries.
 6. Back up config.toml, run `<new>/bin/viska-server migrate`, switch `current` atomically (`ln -sfn` to a tmp name, then `mv -T`), and `systemctl restart viska-server`.
-7. Health gate: `/health` must return `ready:true` and the control `status` must show the home model in `gpu` (if one is configured) within 300 s.
+7. Health gate: `/health` on the configured bind address and port must return `ready:true` and the control `status` must show the home model in `gpu` (if one is configured) within 300 s.
    - **On failure:** switch `current` back, restore the config backup, restart, add the version to `bad_versions`, log an ERROR and exit 1.
    - **On success:** store the seq and keep the previous release plus the current one; delete older releases.
 

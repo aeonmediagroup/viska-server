@@ -164,19 +164,20 @@ class Scheduler:
         if not installed(model_id):
             raise NotReady("model_not_installed")
         async with self._lock:
+            settings = self.settings
             r = self.models.setdefault(model_id, Resident())
             if r.state == "gpu":
                 return r.engine
             if r.failed_until > time.monotonic():
                 raise NotReady("model load backoff")
             need = self._footprint(model_id)
-            budget = self.settings.memory["gpu_budget_mb"]
-            home = self.settings.memory["home_model"]
-            local = self.settings.proofread["local_vram_mb"]
+            budget = settings.memory["gpu_budget_mb"]
+            home = settings.memory["home_model"]
+            local = settings.proofread["local_vram_mb"]
 
             def device_ok() -> bool:
                 free = self.free_mb()
-                return free is None or free - self.settings.memory["reserve_mb"] >= need
+                return free is None or free - settings.memory["reserve_mb"] >= need
 
             def budget_ok() -> bool:
                 used = sum((v.footprint or self._footprint(k)) for k, v in self.models.items() if v.state == "gpu" and k != model_id)
@@ -191,14 +192,14 @@ class Scheduler:
                 await self._evict(key)
             keep_home = False
             if not fits() and home != model_id and home in self.models and self.models[home].state == "gpu":
-                if self.settings.memory["keep_home_on_gpu"] and device_ok():
+                if settings.memory["keep_home_on_gpu"] and device_ok():
                     keep_home = True
                     log.info("budget_exceeded_keep_home model=%s", model_id)
                 elif not self.models[home].leases and not any(m == home for _, m, _ in self._waiting):
-                    if self.settings.memory["keep_home_on_gpu"]:
+                    if settings.memory["keep_home_on_gpu"]:
                         log.warning("home_parked_gpu_full model=%s", model_id)
                     parked = sum(v.state == "cpu_parked" for v in self.models.values())
-                    await self._evict(home, park=parked < self.settings.memory["max_parked_models"])
+                    await self._evict(home, park=parked < settings.memory["max_parked_models"])
             if not (device_ok() if keep_home else fits()):
                 log.warning("insufficient_gpu_memory model=%s", model_id)
                 raise NotReady("insufficient_gpu_memory")
@@ -215,21 +216,28 @@ class Scheduler:
                         await self._call(r.engine.unload)
                         r.engine = None
                         await self._call(gc.collect)
-                        r.engine = await self._call(self.factory, str(model_path(model_id)), self.settings.device, self.settings.compute_type, self.settings.device_config["gpu_index"])
+                        r.engine = await self._call(self.factory, str(model_path(model_id)), settings.device, settings.compute_type, settings.device_config["gpu_index"])
                 else:
-                    r.engine = await self._call(self.factory, str(model_path(model_id)), self.settings.device, self.settings.compute_type, self.settings.device_config["gpu_index"])
+                    r.engine = await self._call(self.factory, str(model_path(model_id)), settings.device, settings.compute_type, settings.device_config["gpu_index"])
                 r.state = "gpu"
                 r.footprint = need
                 after = self._nvml_process()
                 if before is not None and after is not None and after > before:
                     r.footprint = max(need, after - before)
-                    self._measurements[self._key(model_id, r.engine.compute_type if hasattr(r.engine, "compute_type") else self.settings.compute_type)] = r.footprint
+                    self._measurements[self._key(model_id, r.engine.compute_type if hasattr(r.engine, "compute_type") else settings.compute_type)] = r.footprint
                     self._save_state()
                 r.last_use = time.monotonic()
                 return r.engine
             except Exception as exc:
                 self._fatal(exc)
-                r.state, r.engine = "failed", None
+                if r.engine is not None:
+                    try:
+                        await self._call(r.engine.unload)
+                    except Exception as cleanup:  # noqa: BLE001 - failed load must release residency
+                        self._fatal(cleanup)
+                r.engine = None
+                await self._call(gc.collect)
+                r.state = "failed"
                 r.failed_until = time.monotonic() + 60
                 raise NotReady("model load failed") from exc
 

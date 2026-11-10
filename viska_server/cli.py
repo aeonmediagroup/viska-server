@@ -194,8 +194,11 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "models":
             if action == "list":
                 settings = Settings.load()
+                for lang in settings.languages:
+                    model_id = settings.model_for(lang)
+                    print(f"{lang}: {model_id or 'none'}\t{'installed' if model_id and installed(model_id) else 'missing'}\t{'home' if model_id and model_id == settings.memory['home_model'] else ''}")
                 for model_id, spec in catalog().items():
-                    print(f"{model_id}\t{sum(f['size_bytes'] for f in spec['files']) // 1048576}MB\t{'installed' if installed(model_id) else 'missing'}\t{','.join(k for k,v in settings.languages.items() if v == model_id)}")
+                    print(f"{model_id}\t{sum(f['size_bytes'] for f in spec['files']) // 1048576}MB\t{'installed' if installed(model_id) else 'missing'}\t{'home' if model_id == settings.memory['home_model'] else ''}")
             elif action == "install":
                 root_required()
                 for model_id in arguments:
@@ -264,9 +267,18 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "update":
             root_required()
             if args.check:
-                subprocess.run(["viska-server-updater", "--check"], check=True, timeout=120)
+                result = subprocess.run(["viska-server-updater", "--check"], capture_output=True, text=True, timeout=120, check=False)
+                if result.returncode not in (0, 10):
+                    raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+                print(result.stdout.strip() if result.returncode == 10 else (result.stdout.strip() or "No update available"))
             else:
-                subprocess.run(["systemctl", "start", "viska-server-update.service"], check=True, timeout=900)
+                marker = root_path("/run/viska-server-update.manual")
+                marker.write_text("\n")
+                try:
+                    subprocess.run(["systemctl", "start", "viska-server-update.service"], check=True, timeout=900)
+                except BaseException:
+                    marker.unlink(missing_ok=True)
+                    raise
                 subprocess.run(["journalctl", "-fu", "viska-server-update.service", "--no-pager"], timeout=30, check=False)
         else:
             parser.error("invalid command")

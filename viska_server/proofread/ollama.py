@@ -17,9 +17,9 @@ class OllamaProvider(Provider):
         except Exception:  # noqa: BLE001 - optional local service
             return False
 
-    def request(self, messages: list[dict[str, str]]) -> str:
+    def request(self, messages: list[dict[str, str]], timeout: float | None = None) -> str:
         headers = {"Authorization": f"Bearer {self.key}"} if self.cloud else {}
-        response = self.client.post(f"{self.base_url}/api/chat", headers=headers, json={"model": self.model, "messages": messages, "stream": False, "think": False, "options": {"temperature": 0}})
+        response = self.client.post(f"{self.base_url}/api/chat", headers=headers, json={"model": self.model, "messages": messages, "stream": False, "think": False, "options": {"temperature": 0}}, timeout=timeout)
         if response.status_code >= 400:
             raise ProofreadFailed(f"HTTP {response.status_code}")
         return str(response.json().get("message", {}).get("content", ""))

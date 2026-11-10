@@ -142,7 +142,11 @@ def healthy(client: httpx.Client, config: dict, timeout: float = 300) -> bool:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            response = client.get('http://127.0.0.1:8765/health', timeout=3)
+            server = config.get('server', {})
+            host = server.get('host', '127.0.0.1')
+            if host == '0.0.0.0':
+                host = '127.0.0.1'
+            response = client.get(f'http://{host}:{server.get("port", 8765)}/health', timeout=3)
             if response.status_code == 200 and response.json().get('ready') is True:
                 if not home:
                     return True
@@ -171,7 +175,11 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
         config_path = rooted('/etc/viska-server/config.toml')
         config = tomllib.loads(config_path.read_text())
         settings = config.get('updates', {})
-        timer = os.environ.get('VISKA_UPDATE_TRIGGER') == 'timer'
+        manual_marker = rooted('/run/viska-server-update.manual')
+        manual = manual_marker.exists()
+        if manual:
+            manual_marker.unlink()
+        timer = os.environ.get('VISKA_UPDATE_TRIGGER') == 'timer' and not manual
         if settings.get('mode', 'auto') == 'off' and timer and not check:
             return 0
         state_path = rooted('/var/lib/viska-server-updater/state.json')

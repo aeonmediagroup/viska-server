@@ -20,6 +20,7 @@ MODEL_SV='' MODEL_EN='' MODEL_AUTO=''
 while (($#)); do
     case $1 in
         --yes) YES=1; shift ;;
+        --cpu) ACCEL=cpu; shift ;;
         --expose|--accel|--domain|--public-port|--languages|--model|--home|--budget|--wheel|--manifest-url|--ct2-wheel|--pubkey-file)
             (($# >= 2)) || fail "Missing argument for $1"
             flag=$1 value=$2; shift 2
@@ -75,13 +76,23 @@ else
     python3 -m venv --help >/dev/null 2>&1 || apt-get install -y python3-venv
 fi
 if ! command -v ffmpeg >/dev/null 2>&1; then apt-get install -y ffmpeg; fi
+nvidia_pci() {
+    local vendor device_class device_vendor
+    for vendor in "$(path /sys/bus/pci/devices)"/*/vendor; do
+        [[ -f $vendor ]] || continue
+        IFS= read -r device_class < "${vendor%/vendor}/class" || continue
+        IFS= read -r device_vendor < "$vendor" || continue
+        [[ $device_vendor == 0x10de && $device_class == 0x03* ]] && return 0
+    done
+    return 1
+}
 if [[ $ACCEL == auto ]]; then
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
         ACCEL=cuda
+    elif nvidia_pci || { command -v lspci >/dev/null 2>&1 && lspci | grep -qi nvidia; }; then
+        fail 'NVIDIA GPU detected without working nvidia-smi. On Ubuntu run: sudo ubuntu-drivers install; reboot and rerun, or pass --cpu for an explicit CPU install.'
     elif [[ -e $(path /dev/kfd) ]] && command -v rocminfo >/dev/null 2>&1 && rocminfo >/dev/null 2>&1; then
         ACCEL=rocm
-    elif command -v lspci >/dev/null 2>&1 && lspci | grep -qi nvidia; then
-        fail 'NVIDIA GPU detected without working driver. On Ubuntu run: sudo ubuntu-drivers install; reboot and rerun the installer.'
     else
         confirm 'No GPU found; install CPU-only (much slower)?' || fail 'CPU install declined'
         ACCEL=cpu
@@ -206,6 +217,11 @@ install -m 0755 "$DEPLOY_DIR/bin/viska-server-updater" "$(path /opt/viska-server
 ln -sfn "$RELEASE" "$(path /opt/viska-server/current)"
 ln -sfn "$(path /opt/viska-server/bin/viska-server)" "$(path /usr/local/bin/viska-server)"
 ETC=$(path /etc/viska-server)
+# Python 3.10 has no tomllib; the release venv carries tomli there.
+TOML_PYTHON=python3
+if ! python3 -c 'import tomllib' 2>/dev/null && "$RELEASE/bin/python" -c 'import tomli' 2>/dev/null; then
+    TOML_PYTHON=$RELEASE/bin/python
+fi
 if [[ ! -f $ETC/secrets.env ]]; then
     TOKEN=$(openssl rand -base64 48 | tr -d '\n/+=' | cut -c1-48)
     KEY=
@@ -283,6 +299,23 @@ for k,v in {'SV':sv,'EN':en,'HOME':home,'BUDGET':budget,'PUBLIC_URL':url,'MANIFE
 Path(target).write_text(s)
 PY
     chown root:viska-server "$ETC/config.toml"; chmod 0640 "$ETC/config.toml"
+else
+    mapfile -t preserved < <("$TOML_PYTHON" - "$ETC/config.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+with open(sys.argv[1], "rb") as config_file:
+    config = tomllib.load(config_file)
+for key in ("sv", "en", "auto"):
+    print(config.get("languages", {}).get(key, ""))
+PY
+)
+    if [[ $MODEL_SV != "${preserved[0]}" || $MODEL_EN != "${preserved[1]}" || $MODEL_AUTO != "${preserved[2]}" ]]; then
+        printf 'WARNING: model flags differ from preserved config.toml; installing preserved mappings.\n' >&2
+    fi
+    MODEL_SV=${preserved[0]} MODEL_EN=${preserved[1]} MODEL_AUTO=${preserved[2]}
 fi
 printf 'ACCEL=%s\nEXPOSE=%s\nPUBLIC_URL=%s\n' "$ACCEL" "$EXPOSE" "$PUBLIC_URL" > "$ETC/install.env"
 chmod 0644 "$ETC/install.env"
@@ -319,4 +352,18 @@ if [[ -n ${INITIAL_SEQ:-} && ! -f $(path /var/lib/viska-server-updater/state.jso
     printf '{"seq":%s,"bad_versions":[]}\n' "$INITIAL_SEQ" > "$(path /var/lib/viska-server-updater/state.json)"
     chmod 0600 "$(path /var/lib/viska-server-updater/state.json)"
 fi
-"$(path /opt/viska-server/bin/viska-server)" pair
+configured_url=$("$TOML_PYTHON" - "$ETC/config.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+with open(sys.argv[1], "rb") as config_file:
+    print(tomllib.load(config_file).get("server", {}).get("public_url", ""))
+PY
+)
+if [[ -n $configured_url ]]; then
+    "$(path /opt/viska-server/bin/viska-server)" pair
+else
+    printf 'Service: %s; local address: http://127.0.0.1:8765\nSet server.public_url and run sudo viska-server pair to pair a client.\n' "$(systemctl is-active viska-server.service || printf unknown)"
+fi

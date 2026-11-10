@@ -56,8 +56,10 @@ provider = "ollama_cloud"
 model = ""
 # Local or OpenAI-compatible endpoint URL.
 base_url = ""
-# Proofreading request timeout in seconds.
-timeout_seconds = 4.0
+# Base proofreading timeout in seconds; longer dictations add one second per 60 characters.
+timeout_seconds = 8.0
+# Maximum proofreading timeout in seconds.
+max_timeout_seconds = 120.0
 # Allow clients to override the proofreading prompt.
 allow_client_prompt = true
 # Maximum client prompt length.
