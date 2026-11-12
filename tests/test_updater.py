@@ -62,7 +62,12 @@ def test_good_signature_install_switch_prune(rig):
     assert updater.update(client=client) == 0
     assert current.resolve().name == '0.3.0'
     assert old.exists() and not ancient.exists()
-    assert updater.load_state(root / 'var/lib/viska-server-updater/state.json')['seq'] == 1
+    state = updater.load_state(root / 'var/lib/viska-server-updater/state.json')
+    assert state['seq'] == 1
+    assert state['result'] == 'installed: 0.3.0'
+    assert datetime.fromisoformat(state['last_check']).utcoffset().total_seconds() == 0
+    public = json.loads((root / 'var/lib/viska-server/updater-status.json').read_text())
+    assert public == {'last_check': state['last_check'], 'result': state['result']}
     assert ('control', 'drain') in events
     assert ('systemctl', ('restart', 'viska-server')) in events
     assert (config.parent / 'config.toml.bak-0.2.0').exists()
@@ -117,6 +122,7 @@ def test_notify_mode(rig, monkeypatch):
     assert current.resolve().name == '0.2.0'
     assert not events
     assert updater.update(check=True, client=client) == 10
+    assert updater.load_state(rig[0] / 'var/lib/viska-server-updater/state.json')['result'] == 'available: 0.3.0'
 
 
 def test_window_manual_override_and_force(rig, monkeypatch):

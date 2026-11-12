@@ -61,7 +61,7 @@ may be sent in `start`.
      when the host has proofreading switched off (`host_allow_proofread`).
    - `{"type":"error","code":"bad_request"|"empty_audio"|"too_long"|"not_ready"|"model_not_installed"|"internal","message":"..."}`
    Then the server closes with 1000.
-Server also sends `{"type":"ready"}` right after accepting a valid start (informational; client must not wait for it before streaming). The host starts loading the model at that moment, so it is warm when the audio ends.
+Server also sends `{"type":"ready","max_audio_seconds":600}` right after accepting a valid start (informational; client must not wait for it before streaming). The host starts loading the model at that moment, so it is warm when the audio ends.
 
 Errors: `not_ready` means the host is shutting down or the model could not be loaded
 (retry later). `model_not_installed` means the model chosen for the request, whether by
@@ -69,7 +69,7 @@ Errors: `not_ready` means the host is shutting down or the model could not be lo
 It is sent in reply to `start` when the chosen language or model is unusable, and in reply
 to `end` when the `lang` override picked a language without an installed model.
 
-Limits: max 10 min audio (`too_long`), <0.3 s audio → result with empty raw/text (not error). Idle timeout 30 s without frames → error then close. Proofreading gets a 4 s budget; on timeout or failure the raw text is returned with a `warning`.
+`max_audio_seconds` is an optional integer in `/health`, WebSocket `ready` and WebSocket `too_long` errors; older clients may ignore it. Limits: max 10 min audio by default (`too_long`), <0.3 s audio → result with empty raw/text (not error). Idle timeout 30 s without frames → error then close. Proofreading gets a 4 s budget; on timeout or failure the raw text is returned with a `warning`.
 
 ## POST /v1/audio/transcriptions (OpenAI-compatible)
 Auth required. multipart: `file` (any ffmpeg-decodable audio), `model` (ignored), `language` (default sv), `response_format` json|text, extra field `proofread` = off|intuitive.

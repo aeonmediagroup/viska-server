@@ -46,9 +46,22 @@ For Intuitive proofreading, a client-supplied prompt takes precedence when `allo
 
 Pair Viska Voice by scanning the QR code from `sudo viska-server pair`. Paste its pairing link into Viska Desktop's remote host field. Treat the link like a password; rotate the token to invalidate old pairings (`sudo viska-server token rotate`). The service listens on `127.0.0.1:8765` by default. For private access, use **Tailscale serve** and do not expose port 8765. For public access, terminate HTTPS using **Caddy** and configure the trusted hostname; limit upload bodies and redact the `token` query parameter from proxy logs. `/health` is the only unauthenticated endpoint. Never publish the administrative Unix socket.
 
+## Use with other OpenAI-compatible clients
+
+Send a multipart transcription request with a bearer token:
+
+```sh
+curl https://your-private-host.example/v1/audio/transcriptions \
+  -H "Authorization: Bearer $VISKA_SERVER_TOKEN" \
+  -F "file=@recording.wav" -F "model=whisper-1" \
+  -F "language=en" -F "response_format=json"
+```
+
+`file` is required. Any `model` string is accepted: catalog IDs select that installed model, while unknown IDs (including `whisper-1`) use the effective language model. `language` defaults to Swedish; `prompt` is passed to the recogniser as its initial prompt (the last 600 characters are used), and `temperature` is accepted but ignored. `response_format=json` (default) returns `{"text":"..."}`, `text` returns plain text, and `verbose_json` includes `task`, `language`, `duration` in seconds and `text`. Viska's `proofread=intuitive` extension remains available: with it, `prompt` is instead the client's proofreading prompt, as in the Viska host protocol, and JSON may also include `raw`. There is no streaming or translation, only transcription. The configured audio length limit (600 seconds by default) and upload-size limit apply.
+
 ## CLI reference
 
-`viska-server serve`, `status`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
+`viska-server serve`, `status [--json]`, `selftest`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
 
 Updates can be `auto`, `notify`, or `off` under `[updates]`; auto installs run inside a configured local time window. Release manifests are Ed25519-signed; the updater checks the wheel's size and SHA-256, drains active sessions, tests health, and rolls back the release and configuration on a failed health gate. `sudo viska-server update --check` checks availability; `sudo viska-server update` triggers an update. Keep `/etc/viska-server/secrets.env` private.
 

@@ -36,6 +36,7 @@ class Resident:
     last_use: float = 0
     failed_until: float = 0
     footprint: int = 0
+    measured_vram_mb: int | None = None
 
 
 class Scheduler:
@@ -62,6 +63,15 @@ class Scheduler:
         self.queue_max = 0
         self.last_non_home = time.monotonic()
         self._measurements = self._read_state()
+
+    def total_mb(self) -> int | None:
+        try:
+            import pynvml  # type: ignore[import-not-found]
+            pynvml.nvmlInit()
+            handle = pynvml.nvmlDeviceGetHandleByIndex(self.settings.device_config["gpu_index"])
+            return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total // 1048576)
+        except Exception:  # noqa: BLE001 - optional monitoring
+            return None
 
     def _nvml_free(self) -> int | None:
         try:
@@ -223,6 +233,7 @@ class Scheduler:
                 r.footprint = need
                 after = self._nvml_process()
                 if before is not None and after is not None and after > before:
+                    r.measured_vram_mb = after - before
                     r.footprint = max(need, after - before)
                     self._measurements[self._key(model_id, r.engine.compute_type if hasattr(r.engine, "compute_type") else settings.compute_type)] = r.footprint
                     self._save_state()
@@ -304,6 +315,8 @@ class Scheduler:
                 peak = self._nvml_process()
                 other = sum(resident.footprint for key, resident in self.models.items() if key != model_id and resident.state == "gpu")
                 candidate = max(0, peak - other) if peak is not None else 0
+                if candidate:
+                    self.models[model_id].measured_vram_mb = max(self.models[model_id].measured_vram_mb or 0, candidate)
                 if candidate > self.models[model_id].footprint:
                     self.models[model_id].footprint = candidate
                     self._measurements[self._key(model_id, engine.compute_type if hasattr(engine, "compute_type") else self.settings.compute_type)] = candidate

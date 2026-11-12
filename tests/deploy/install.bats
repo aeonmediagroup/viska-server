@@ -25,6 +25,7 @@ while (($#)); do
 done
 /usr/bin/install "${args[@]}"
 SH
+  export SELFTEST_CALLS="$BATS_TEST_TMPDIR/selftest-calls"
   cat > "$STUB/python3" <<'SH'
 #!/bin/bash
 if [[ ${1:-} == -m && ${2:-} == venv && ${3:-} != --help ]]; then
@@ -35,6 +36,11 @@ exit 0
 PY
   cat > "$3/bin/viska-server" <<'PY'
 #!/bin/sh
+if [ "$1" = selftest ]; then
+  printf 'called\n' >> "$SELFTEST_CALLS"
+  if [ "${SELFTEST_FAIL:-0}" = 1 ]; then printf 'RuntimeError: CUDA unavailable\n' >&2; exit 1; fi
+  printf 'Model: fake  Device: cpu  Compute type: int8\nLoad: 0.1 s  Inference: 0.2 s  VRAM after load: n/a MB\nOK\n'
+fi
 exit 0
 PY
   chmod +x "$3/bin/"*
@@ -53,6 +59,8 @@ SH
   run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
   [ "$status" -eq 0 ]
   [ -f "$VISKA_SERVER_ROOT/etc/viska-server/config.toml" ]
+  [ -f "$SELFTEST_CALLS" ]
+  [[ "$output" == *'Selftest: Model: fake'* ]]
   grep -q 'sv = "kb-whisper-medium-ct2"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
   grep -q '^ACCEL=cuda' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
   grep -q '^EXPOSE=tailscale' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
@@ -60,6 +68,23 @@ SH
   [ -f "$VISKA_SERVER_ROOT/etc/systemd/system/viska-server-update.timer" ]
   [ "$(stat -f %Lp "$VISKA_SERVER_ROOT/etc/viska-server/secrets.env")" = 640 ]
   [ "$(stat -f %Lp "$VISKA_SERVER_ROOT/etc/viska-server/config.toml")" = 640 ]
+}
+
+@test 'failed selftest reports installed but unable to transcribe and exits nonzero' {
+  export SELFTEST_FAIL=1
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 1 ]
+  [ -f "$SELFTEST_CALLS" ]
+  [[ "$output" == *'installed but cannot transcribe'* ]]
+  [[ "$output" == *'sudo viska-server doctor'* ]]
+}
+
+@test 'service not ready does not run selftest and exits nonzero' {
+  printf '#!/bin/sh\nprintf "{\\"ready\\":false}"\n' > "$STUB/curl"
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 1 ]
+  [ ! -f "$SELFTEST_CALLS" ]
+  [[ "$output" == *'not run (service did not become ready)'* ]]
 }
 
 @test 'second run preserves config and secrets' {

@@ -2,6 +2,12 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+- Readable operational status with `--json`, a scheduler-backed `selftest`, and an installation inference gate.
+- OpenAI-compatible transcription response formats, ASR prompt and unknown-model fallback.
+
 ## [0.2.3] - 2026-11-10
 
 ### Changed

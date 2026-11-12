@@ -345,9 +345,15 @@ for _ in $(seq 1 300); do
     if [[ -n $ROOT ]]; then break; fi
     sleep 1
 done
-if [[ $READY != 1 ]]; then printf 'WARNING: Viska Server did not become ready within 300 seconds. Check journalctl -u viska-server.\n' >&2; fi
+SELFTEST_RESULT='not run (service did not become ready)'
+SELFTEST_OK=0
+if [[ $READY == 1 ]]; then
+    if SELFTEST_RESULT=$("$(path /opt/viska-server/bin/viska-server)" selftest 2>&1); then
+        SELFTEST_OK=1
+    fi
+fi
 systemctl enable --now viska-server-update.timer
-printf '\nViska Server %s installed; accelerator=%s, exposure=%s, URL=%s\n' "$VERSION" "$ACCEL" "$EXPOSE" "${PUBLIC_URL:-local only}"
+printf '\nViska Server %s installed; accelerator=%s, exposure=%s, URL=%s\nSelftest: %s\n' "$VERSION" "$ACCEL" "$EXPOSE" "${PUBLIC_URL:-local only}" "$SELFTEST_RESULT"
 if [[ -n ${INITIAL_SEQ:-} && ! -f $(path /var/lib/viska-server-updater/state.json) ]]; then
     printf '{"seq":%s,"bad_versions":[]}\n' "$INITIAL_SEQ" > "$(path /var/lib/viska-server-updater/state.json)"
     chmod 0600 "$(path /var/lib/viska-server-updater/state.json)"
@@ -366,4 +372,7 @@ if [[ -n $configured_url ]]; then
     "$(path /opt/viska-server/bin/viska-server)" pair
 else
     printf 'Service: %s; local address: http://127.0.0.1:8765\nSet server.public_url and run sudo viska-server pair to pair a client.\n' "$(systemctl is-active viska-server.service || printf unknown)"
+fi
+if [[ $SELFTEST_OK != 1 ]]; then
+    fail "Service is installed but cannot transcribe. Selftest: $SELFTEST_RESULT. Run sudo viska-server doctor, check the driver/CUDA libraries and installed models, then rerun sudo viska-server selftest."
 fi

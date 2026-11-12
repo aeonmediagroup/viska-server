@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -145,13 +147,110 @@ def doctor() -> None:
         print(f"{key}: {value}")
 
 
+def _duration(seconds: object) -> str:
+    if seconds is None:
+        return "never"
+    total = int(float(str(seconds)))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    if minutes:
+        return f"{minutes} min {secs} s"
+    return f"{secs} s"
+
+
+_MODEL_STATES = {"gpu": "on the GPU", "ram": "parked in RAM", "disk": "installed, not loaded", "loading": "loading", "failed": "failed to load (see the journal)", "missing": "not installed"}
+_PROOF_REASONS = {
+    "disabled": "turned off in config.toml ([proofread] enabled)",
+    "no_api_key": "no API key: run sudo viska-server keys set ollama",
+    "unreachable": "the provider does not answer",
+}
+
+
+def format_status(data: dict[str, Any]) -> str:
+    def mb(value: object) -> str:
+        return "unknown" if value is None else f"{value} MB"
+
+    lines = [
+        f"Viska Server {data['version']}",
+        "",
+        "Runtime",
+        f"  Up for {_duration(data['uptime'])} on {data['device']} ({data['compute_type']})",
+        f"  Sessions: {data['sessions']} active / {data['sessions_total']} total, {data['queue_depth']} waiting",
+        "",
+        "Models",
+    ]
+    for model_id, row in data["models"].items():
+        state = _MODEL_STATES.get(row["state"], row["state"])
+        details = [state]
+        if row["vram_mb"] is not None:
+            details.append(f"{row['vram_mb']} MB VRAM")
+        if row["leases"]:
+            details.append(f"in use by {row['leases']}")
+        elif row["idle_seconds"] is not None:
+            details.append(f"idle for {_duration(row['idle_seconds'])}")
+        lines.append(f"  {model_id}{' (home)' if row['home'] else ''}: {', '.join(details)}")
+    vram = data["vram"]
+    lines += [
+        "",
+        "GPU memory",
+        f"  {mb(vram['free_mb'])} free of {mb(vram['total_mb'])}; budget {data['gpu_budget_mb']} MB, reserve {data['reserve_mb']} MB",
+        "",
+        "Languages",
+    ]
+    for lang, row in data["languages"].items():
+        lines.append(f"  {lang} -> {row['model'] or 'no model'}{'' if row['installed'] else ' (not installed)'}")
+    proof = data["proofread"]
+    state = "available" if proof["available"] else "unavailable: " + _PROOF_REASONS.get(proof["reason"], str(proof["reason"]))
+    limits = data["limits"]
+    lines += [
+        "",
+        "Proofreading",
+        f"  {proof['provider']} / {proof['model'] or 'default model'}: {state}",
+        f"  Time limit: {proof['timeout_seconds']} s plus 1 s per 60 characters, at most {proof['max_timeout_seconds']} s",
+        "",
+        "Limits",
+        f"  Audio: {_duration(limits['max_audio_seconds'])} per dictation; idle timeout {limits['idle_timeout_seconds']} s; progressive {'on' if limits['progressive'] else 'off'}",
+        "",
+        "Recent errors",
+        f"  {data['errors_total']} since start" + ("" if data["recent_errors"] else "; none recorded"),
+    ]
+    for error in data["recent_errors"]:
+        lines.append(f"  {error['time']}  {error['code']}")
+    updates = data["updates"]
+    lines += [
+        "",
+        "Updates",
+        f"  Mode: {updates['mode']}; last check: {updates['last_check'] or 'never'}; result: {updates['result'] or 'none'}",
+    ]
+    return "\n".join(lines)
+
+
+def selftest_advice(result: dict[str, object]) -> str:
+    detail = str(result.get("error", ""))
+    if any(marker in detail.lower() for marker in ("cuda", "cudnn", "nvidia", "library", "nvidia-smi", "unable to load ct2")):
+        return "Run sudo viska-server doctor; install/check the GPU driver and CUDA libraries."
+    if "model" in detail.lower():
+        return "Run sudo viska-server doctor and sudo viska-server models list; install the mapped model."
+    if detail == "busy":
+        return "Wait for active dictations to finish and retry."
+    return "Run sudo viska-server doctor and check model/device configuration."
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="viska-server")
-    parser.add_argument("command", choices=["serve", "status", "config", "models", "prompt", "token", "pair", "keys", "update", "doctor", "migrate", "version"])
+    parser.add_argument("command", choices=["serve", "status", "selftest", "config", "models", "prompt", "token", "pair", "keys", "update", "doctor", "migrate", "version"])
     parser.add_argument("action", nargs="?")
     parser.add_argument("arguments", nargs="*")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--json", action="store_true", help="JSON output for status")
     args = parser.parse_args(argv)
+    if args.json and args.command != "status":
+        parser.error("--json is only valid with status")
     try:
         command, action, arguments = args.command, args.action, args.arguments
         if command == "serve":
@@ -164,9 +263,24 @@ def main(argv: list[str] | None = None) -> int:
             root_required()
             migrate()
         elif command == "status":
-            print(asyncio.run(request({"cmd": "status"})))
-            config = Settings.load()
-            print(httpx.get(f"http://127.0.0.1:{config.server['port']}/health", timeout=3).json())
+            if action or arguments:
+                parser.error("invalid status command")
+            data = asyncio.run(request({"cmd": "status"}))
+            print(json.dumps(data, ensure_ascii=False) if args.json else format_status(data))
+        elif command == "selftest":
+            if action or arguments:
+                parser.error("invalid selftest command")
+            try:
+                result = asyncio.run(request({"cmd": "selftest"}))
+            except (OSError, ValueError):
+                print("viska-server: Service is not running. Start it with sudo systemctl start viska-server.", file=sys.stderr)
+                return 2
+            if not result.get("ok"):
+                print(f"viska-server: selftest failed ({result.get('error_class', 'Error')}): {result.get('error', 'unknown')}. {selftest_advice(result)}", file=sys.stderr)
+                return 1
+            print(f"Model: {result['model']}  Device: {result['device']}  Compute type: {result['compute_type']}")
+            print(f"Load: {result['load_seconds']} s  Inference: {result['inference_seconds']} s  VRAM after load: {result['vram_after_load_mb'] if result['vram_after_load_mb'] is not None else 'n/a'} MB")
+            print("OK")
         elif command == "config":
             if action == "check":
                 Settings.load()

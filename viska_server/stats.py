@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import resource
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
@@ -12,6 +14,11 @@ log = logging.getLogger(__name__)
 class Stats:
     sessions_total: int = 0
     errors_total: int = 0
+    recent_errors: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=5))
+
+    def record_error(self, code: str) -> None:
+        self.errors_total += 1
+        self.recent_errors.appendleft({"code": code, "time": datetime.now(timezone.utc).isoformat()})
 
     def report(self, scheduler: object, sessions: int) -> None:
         models = getattr(scheduler, "models", {})

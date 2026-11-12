@@ -1,10 +1,10 @@
 {
-  "desktop_commit": "a7c06c00d2423dc817e856b301d777a501ba1636",
+  "desktop_commit": "3454fa860b71cbbe4deb11e1c9356442f3111f49",
   "sha256": {
-    "HOST_PROTOCOL.md": "3d68c7a3c4d1268af5e447ae35f818483d5c54a97786077649a5439b377c8b0e",
+    "HOST_PROTOCOL.md": "10813e1e7b3aabcd611d1118d9fea7eb8d66044a4e9ccc696b39727732c784e2",
     "hallucinations.json": "146398cd99c345cd27478f8f6cd5849ab3fddac574fc3fa4284b83b67f732b80",
     "models.json": "b9a327a85556bc33a94267559c4e566714caeface87a9ca34fa634caf6607710",
-    "prompts/en.json": "6e12e6e2dd3094a8013d28a1de8149d764eebb8d10fa572f14ef465b35cac43f",
-    "prompts/sv.json": "35f9858f0e7e61fcd6240ac17cfaf57081b44243795f74661b30f848d9d94222"
+    "prompts/en.json": "654fb07389a9323cb021e75777d68bd2e37427359510050e2555de8d18c26b26",
+    "prompts/sv.json": "3d7fe40681836b93cd81ea53c5318e44c9d3cc0e5ef19d904133756f41de3a2d"
   }
 }

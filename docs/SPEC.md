@@ -84,7 +84,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - The server may send `{"type":"partial","seq":n,"text":"<all text so far>"}` only to clients that were granted progressive.
   - The `result` adds `"prompt_source": "client"|"server"|"default"` when proofreading ran.
   - New error code? **No.** Too many sessions → `not_ready` with message `busy`, because unknown codes would confuse old clients.
-- **`POST /v1/audio/transcriptions`**: adds an optional form field `prompt`.
+- **`POST /v1/audio/transcriptions`**: OpenAI-compatible multipart transcription fields are described below.
   - Size is enforced on bytes actually streamed: `max_upload_mb`, default 64 → 413 `too_long`.
   - The upload is decoded by an ffmpeg pipe with decoding capped at `max_audio_seconds + 1` and PCM reading capped at `max_audio_seconds`; nothing is written to disk.
 - **Client prompt semantics:** the prompt replaces the system prompt for the intuitive level. The server
@@ -104,6 +104,17 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - `max_sessions` (default 4) concurrent WS sessions
   - uvicorn: `workers=1`, `timeout_keep_alive=5`, `limit_concurrency=64`, `ws_ping_interval=20`, `ws_ping_timeout=20`, `ws_per_message_deflate=False`, `timeout_graceful_shutdown=30`, `proxy_headers=True`, `access_log=False`
 - **Privacy:** never log audio, text, prompt text or tokens; log only durations, sizes, codes and model ids.
+
+### Use with other OpenAI-compatible clients
+
+```sh
+curl https://your-private-host.example/v1/audio/transcriptions \
+  -H "Authorization: Bearer $VISKA_SERVER_TOKEN" \
+  -F "file=@recording.wav" -F "model=whisper-1" \
+  -F "language=en" -F "response_format=verbose_json"
+```
+
+The multipart `file` field is required. A catalog model ID selects that installed model; any unknown `model` string falls back to the effective language mapping. `language` defaults to `sv`; `prompt` is passed as `initial_prompt` to the ASR engine (its last 600 characters) unless `proofread=intuitive` is set, in which case it is the client's proofreading prompt (at most `max_prompt_chars`), and `temperature` is accepted but ignored. `response_format=json` defaults to `{"text":...}` (and retains Viska's `raw` when proofreading applies); `text` emits plain text, and `verbose_json` emits `{"task":"transcribe","language":...,"duration":...,"text":...}`. `proofread=intuitive` remains a Viska extension. Bearer-token authentication is required. There is no streaming or translation: only transcription, subject to the configured audio-length and upload-size limits.
 
 ## 5. config.toml (schema 1)
 
@@ -281,7 +292,9 @@ Progressive transcription is granted only when `[server] progressive = true` and
 - `/run/viska-server/control.sock`, mode 0660, owner viska-server.
 - Peer credentials (`SO_PEERCRED`) must be uid 0 or the service uid.
 - Line protocol of JSON objects:
-  - `{"cmd":"status"}` → models with state, footprint and last use; sessions; queue depth; uptime; version; device; VRAM; RSS
+  - `{"cmd":"status"}` → version, uptime, device/compute, active and total sessions; catalog/installed/mapped model residency, measured VRAM, leases and idle seconds; GPU total/free, budget/reserve; effective language mappings and fallback; proofreading availability/reason and deadlines; limits; five latest error codes and UTC timestamps; updater mode and saved check/result if available.
+  - `{"cmd":"selftest"}` → scheduler-leased inference on two seconds of synthetic 440 Hz audio; model, device, compute type, load and inference time and process VRAM, or a diagnostic error.
+  - The root-only updater state stays private; the updater writes only last-check time and result to a readable `/var/lib/viska-server/updater-status.json` for status reporting.
   - `{"cmd":"drain","timeout":600}` → stops admitting new sessions (new ones get `not_ready`/`busy`), waits until there are 0 sessions and 0 jobs, replies `{"ok":true}` or `{"ok":false,"active":n}` on timeout
   - `{"cmd":"resume"}`
 - The CLI and the updater use it.
@@ -305,7 +318,8 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 | Command | Effect |
 |---|---|
 | `serve` | run the service (systemd ExecStart) |
-| `status` | human summary via the control socket and `/health` |
+| `selftest` | run synthetic audio through the running service and scheduler; exit 0 on success, 1 on inference failure, 2 if the service is stopped |
+| `status [--json]` | human-readable summary or identical control-socket data as JSON |
 | `config check` / `config show` / `config get KEY` / `config set KEY VALUE` / `config edit` | `edit` opens `$EDITOR`, validates, reloads |
 | `models list` | catalog with installed / state / languages / size |
 | `models install ID…` | download with sha256 verification into `/var/lib/viska-server/models/ID`, chown to the service user |
@@ -365,7 +379,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
        - a log filter that deletes the `token` query
 
        Open ufw 80/443 if ufw is active, and reload Caddy.
-  10. Print a summary and run `viska-server pair` when `public_url` is configured; otherwise print the local address and instructions to set an address before pairing.
+  10. After readiness, run `viska-server selftest` and include its output in the summary. Exit nonzero with an explicit installed-but-not-transcribing warning when readiness or inference fails. Run `viska-server pair` when `public_url` is configured; otherwise print the local address and instructions to set an address before pairing.
   11. Write install.env and enable the update timer.
 
 **Units (`deploy/systemd/`):**

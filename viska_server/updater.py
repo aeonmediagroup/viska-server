@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 if sys.version_info >= (3, 11):
@@ -184,6 +184,19 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
             return 0
         state_path = rooted('/var/lib/viska-server-updater/state.json')
         state = load_state(state_path)
+
+        def record_check(result: str) -> None:
+            state['last_check'] = datetime.now(timezone.utc).isoformat()
+            state['result'] = result
+            save_state(state_path, state)
+            # The service cannot read the root-only updater state directory.
+            public = rooted('/var/lib/viska-server/updater-status.json')
+            public.parent.mkdir(parents=True, exist_ok=True)
+            temporary = public.with_suffix('.tmp')
+            temporary.write_text(json.dumps({'last_check': state['last_check'], 'result': result}) + '\n')
+            temporary.chmod(0o644)
+            temporary.replace(public)
+
         owned_client = client is None
         if client is None:
             client = httpx.Client(timeout=httpx.Timeout(15, connect=5))
@@ -193,13 +206,17 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
             seq, version = manifest['seq'], manifest['version']
             if seq <= state.get('seq', 0) or version in state.get('bad_versions', []):
                 LOG.info('No eligible update')
+                record_check('no_update')
                 return 0
             print(f'Update available: {version}')
             if check:
+                record_check(f'available: {version}')
                 return 10
             if settings.get('mode') == 'notify':
+                record_check(f'available: {version}')
                 return 0
             if timer and not force_window and not in_window(settings.get('window', '03:00-05:00'), now):
+                record_check(f'available: {version}')
                 return 0
             releases = rooted('/opt/viska-server/releases')
             releases.mkdir(parents=True, exist_ok=True)
@@ -246,6 +263,7 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
             if not result.get('ok'):
                 control('resume')
                 LOG.warning('Update postponed: active sessions remain')
+                record_check(f'postponed: {version}')
                 return 0
             backup = config_path.with_name(f'config.toml.bak-{previous.name}')
             switched = False
@@ -271,11 +289,11 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
                         except OSError:
                             LOG.exception('Could not resume previous service after failed update')
                     state.setdefault('bad_versions', []).append(version)
-                    save_state(state_path, state)
+                    record_check(f'failed: {version}')
                     LOG.error('Update to %s failed; restored previous release', version)
                 raise
             state['seq'] = seq
-            save_state(state_path, state)
+            record_check(f'installed: {version}')
             for candidate in releases.iterdir():
                 if candidate.is_dir() and candidate not in {previous, destination}:
                     shutil.rmtree(candidate)

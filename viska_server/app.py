@@ -97,8 +97,13 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     proof = provider or build(settings)
     available = False
     io = ThreadPoolExecutor(max_workers=4, thread_name_prefix="viska-io")
-    control = Control(schedule)
     stats = Stats()
+
+    def proof_status() -> dict[str, Any]:
+        reason = None if available else "disabled" if not current.proofread["enabled"] else "no_api_key" if current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key else "unreachable"
+        return {"available": available, "reason": reason}
+
+    control = Control(schedule, stats, proof_status)
     failures: dict[str, deque[float]] = defaultdict(deque)
     active = 0
     uploads = 0
@@ -246,7 +251,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             retired.remove(chosen_provider)
             chosen_provider.close()
 
-    async def pipeline(audio: np.ndarray, lang: str | None, mode: str, prompt: str | None, config: Settings, session: object | None, raw: str | None = None, model_id: str | None = None, chosen_provider: Any = None, proof_available: bool | None = None) -> dict[str, Any]:
+    async def pipeline(audio: np.ndarray, lang: str | None, mode: str, prompt: str | None, config: Settings, session: object | None, raw: str | None = None, model_id: str | None = None, chosen_provider: Any = None, proof_available: bool | None = None, initial_prompt: str = "") -> dict[str, Any]:
         start = time.monotonic()
         ms = len(audio) * 1000 // SAMPLE_RATE
         asr_ms = 0
@@ -256,7 +261,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             else:
                 model = selected(lang, model_id, config)
                 t = time.monotonic()
-                raw = await schedule.transcribe(model, audio, lang, session)
+                raw = await schedule.transcribe(model, audio, lang, session, initial_prompt)
                 asr_ms = int((time.monotonic() - t) * 1000)
         text, warning, source = raw, None, None
         proof_ms = 0
@@ -301,13 +306,14 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             device = "rocm"
         result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": ["client_prompt"] + (["progressive"] if current.server["progressive"] else [])}
         if not available:
-            result["proofread_reason"] = "disabled" if not current.proofread["enabled"] else "no_api_key" if current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key else "unreachable"
+            result["proofread_reason"] = proof_status()["reason"]
         return result
 
     @app.get("/v1/models")
     async def models(request: Request) -> Response:
         ok, throttled = authorized(bearer(request.headers.get("authorization")), peer_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for")), current.limits["auth_failures_per_minute"])
         if not ok:
+            stats.record_error("unauthorized")
             return JSONResponse({"error": "unauthorized"}, status_code=429 if throttled else 401, headers={"WWW-Authenticate": "Bearer"})
         mapping = current.languages
         effective = {k: v for k, v in mapping.items() if v and installed(v)}
@@ -322,6 +328,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         ip = peer_ip(ws.client.host if ws.client else None, ws.headers.get("x-forwarded-for"))
         ok, throttled = authorized(bearer(ws.headers.get("authorization")) or ws.query_params.get("token"), ip, current.limits["auth_failures_per_minute"])
         if not ok:
+            stats.record_error("unauthorized")
             try:
                 if throttled:
                     await ws.close(code=4429)
@@ -333,7 +340,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         await ws.accept()
 
         async def error(code: str, message: str, **extra: Any) -> None:
-            stats.errors_total += 1
+            stats.record_error(code)
             await ws.send_json({"type": "error", "code": code, "message": message, **extra})
             await ws.close(code=1000)
 
@@ -510,6 +517,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         ip = peer_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for"))
         ok, throttled = authorized(bearer(request.headers.get("authorization")), ip, current.limits["auth_failures_per_minute"])
         if not ok:
+            stats.record_error("unauthorized")
             return JSONResponse({"error": "unauthorized"}, status_code=429 if throttled else 401, headers={"WWW-Authenticate": "Bearer"})
         config = current
         limit = config.limits["max_upload_mb"] * 1048576
@@ -517,24 +525,32 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         if length is not None:
             try:
                 if int(length) > limit:
+                    stats.record_error("too_long")
                     return JSONResponse({"error": "too_long"}, status_code=413)
             except ValueError:
+                stats.record_error("bad_request")
                 return JSONResponse({"error": "bad_request"}, status_code=400)
         if control.draining or uploads >= config.server["max_sessions"]:
+            stats.record_error("not_ready")
             return JSONResponse({"error": "not_ready"}, status_code=503)
         uploads += 1
         control.sessions += 1
         stats.sessions_total += 1
         upload_provider, upload_proof_available = proof, available
         in_flight_proofs[upload_provider] += 1
+
+        def reject(code: str, status_code: int) -> JSONResponse:
+            stats.record_error(code)
+            return JSONResponse({"error": code}, status_code=status_code)
+
         try:
             body = bytearray()
             async for chunk in request.stream():
                 if len(body) + len(chunk) > limit:
-                    return JSONResponse({"error": "too_long"}, status_code=413)
+                    return reject("too_long", 413)
                 body.extend(chunk)
             if not request.headers.get("content-type", "").lower().startswith("multipart/form-data;"):
-                return JSONResponse({"error": "bad_request"}, status_code=400)
+                return reject("bad_request", 400)
 
             async def memory_stream():
                 for offset in range(0, len(body), 65536):
@@ -546,50 +562,59 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             try:
                 form = await parser.parse()
             except (MultiPartException, KeyError, ValueError):
-                return JSONResponse({"error": "bad_request"}, status_code=400)
+                return reject("bad_request", 400)
             try:
                 part = form.get("file")
                 if not isinstance(part, UploadFile):
-                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                    return reject("bad_request", 400)
                 model = form.get("model", "")
                 language_value = form.get("language", "sv")
                 response_format = form.get("response_format", "json")
                 proofread = form.get("proofread", "off")
                 prompt = form.get("prompt")
-                if not all(isinstance(v, str) for v in (model, language_value, response_format, proofread)) or (prompt is not None and not isinstance(prompt, str)):
-                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                temperature = form.get("temperature")
+                if not all(isinstance(v, str) for v in (model, language_value, response_format, proofread)) or (prompt is not None and not isinstance(prompt, str)) or (temperature is not None and not isinstance(temperature, str)):
+                    return reject("bad_request", 400)
                 assert isinstance(model, str) and isinstance(language_value, str) and isinstance(response_format, str) and isinstance(proofread, str)
                 assert prompt is None or isinstance(prompt, str)
                 try:
                     lang = language(language_value)
-                    if proofread not in ("off", "intuitive") or response_format not in ("json", "text") or (prompt is not None and len(prompt) > config.proofread["max_prompt_chars"]):
+                    if proofread not in ("off", "intuitive") or response_format not in ("json", "text", "verbose_json") or (prompt is not None and len(prompt) > config.proofread["max_prompt_chars"]):
                         raise ValueError("invalid form")
                 except ValueError:
-                    return JSONResponse({"error": "bad_request"}, status_code=400)
+                    return reject("bad_request", 400)
+                model_id = model if model in catalog() else config.model_for(lang)
                 try:
-                    selected(lang, model or None, config)
+                    selected(lang, model_id, config)
                 except NotReady:
-                    return JSONResponse({"error": "model_not_installed"}, status_code=409)
+                    return reject("model_not_installed", 409)
                 data = await part.read()
             finally:
                 await form.close()
             try:
                 audio = await asyncio.get_running_loop().run_in_executor(io, decode_audio, data, config.max_audio_seconds)
-                result = await pipeline(audio, lang, proofread, prompt, config, object(), model_id=model or None, chosen_provider=upload_provider, proof_available=upload_proof_available)
+                # `prompt` has two meanings. With Viska's proofread=intuitive it is the client's
+                # proofreading prompt (HOST_PROTOCOL); for plain OpenAI clients it is the
+                # recogniser's prompt, of which the tail is kept as OpenAI does.
+                proof_prompt = prompt if proofread == "intuitive" else None
+                asr_prompt = "" if proofread == "intuitive" else (prompt or "")[-600:]
+                result = await pipeline(audio, lang, proofread, proof_prompt, config, object(), model_id=model_id, chosen_provider=upload_provider, proof_available=upload_proof_available, initial_prompt=asr_prompt)
             except AudioTooLong:
-                return JSONResponse({"error": "too_long"}, status_code=413)
+                return reject("too_long", 413)
             except ValueError:
-                return JSONResponse({"error": "bad_request"}, status_code=400)
+                return reject("bad_request", 400)
             except NotReady:
-                return JSONResponse({"error": "not_ready"}, status_code=503)
+                return reject("not_ready", 503)
             except (OSError, subprocess.TimeoutExpired):
-                return JSONResponse({"error": "internal"}, status_code=500)
+                return reject("internal", 500)
         finally:
             release_provider(upload_provider)
             uploads -= 1
             control.sessions -= 1
         if response_format == "text":
             return PlainTextResponse(result["text"])
+        if response_format == "verbose_json":
+            return JSONResponse({"task": "transcribe", "language": lang or "auto", "duration": len(audio) / SAMPLE_RATE, "text": result["text"]})
         response: dict[str, Any] = {"text": result["text"]}
         if result["proofread_applied"]:
             response["raw"] = result["raw"]

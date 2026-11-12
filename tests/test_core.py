@@ -161,6 +161,87 @@ async def test_control(monkeypatch, settings):
         schedule.close()
 
 
+def test_status_text_and_json_with_fake_scheduler(settings, installed_models, monkeypatch, capsys):
+    import json
+    from unittest.mock import patch
+
+    from viska_server.cli import main
+
+    scheduler = Scheduler(settings, factory=FakeEngine, free_mb=lambda: 2048)
+    control = Control(scheduler)
+    control.stats = __import__("viska_server.stats", fromlist=["Stats"]).Stats()
+    control.stats.sessions_total = 3
+    control.stats.record_error("bad_request")
+    control.sessions = 1
+    control.proof_status = lambda: {"available": False, "reason": "no_api_key"}
+    monkeypatch.setattr(scheduler, "total_mb", lambda: 4096)
+    monkeypatch.setattr(scheduler, "_nvml_process", lambda: 128)
+    async def fake_request(_request):
+        return control.status()
+
+    with patch("viska_server.cli.request", side_effect=fake_request):
+        assert main(["status"]) == 0
+        text = capsys.readouterr().out
+        assert all(title in text for title in ("Runtime", "Models", "GPU memory", "Languages", "Proofreading", "Limits", "Recent errors", "Updates"))
+        assert "1 active / 3 total" in text and "(home)" in text and "sudo viska-server keys set ollama" in text
+        assert main(["status", "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data == control.status()
+        assert data["languages"]["auto"]["model"] == settings.model_for(None)
+        assert data["languages"]["other"] == data["languages"]["auto"]
+        assert data["recent_errors"][0]["code"] == "bad_request"
+        assert data["recent_errors"][0]["time"].endswith("+00:00")
+        assert data["vram"]["total_mb"] == 4096
+    scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_selftest_uses_scheduler_lease(settings, installed_models, monkeypatch):
+    class SelftestEngine(FakeEngine):
+        def transcribe(self, audio, lang, initial_prompt="", vad_filter=True):
+            assert len(audio) == 32000 and not vad_filter
+            assert audio.std() > 0.001
+            return super().transcribe(audio, lang, initial_prompt)
+
+    scheduler = Scheduler(settings, factory=SelftestEngine)
+    control = Control(scheduler)
+    monkeypatch.setattr(scheduler, "_nvml_process", lambda: 44)
+    try:
+        result = await control.selftest()
+        assert result["ok"] and result["model"] == settings.memory["home_model"]
+        assert result["vram_after_load_mb"] == 44
+        assert scheduler.jobs_total == 1
+        assert scheduler.models[result["model"]].leases == 0
+        assert scheduler.models[result["model"]].engine.calls == 1
+    finally:
+        scheduler.close()
+
+
+def test_cli_selftest_success_failure_and_stopped(monkeypatch, capsys):
+    from viska_server.cli import main
+
+    async def success(_command):
+        return {"ok": True, "model": "home", "device": "cpu", "compute_type": "int8", "load_seconds": 0.1, "inference_seconds": 0.2, "vram_after_load_mb": None}
+
+    monkeypatch.setattr("viska_server.cli.request", success)
+    assert main(["selftest"]) == 0
+    assert "OK" in capsys.readouterr().out
+
+    async def failure(_command):
+        return {"ok": False, "error_class": "RuntimeError", "error": "CUDA library missing"}
+
+    monkeypatch.setattr("viska_server.cli.request", failure)
+    assert main(["selftest"]) == 1
+    assert "sudo viska-server doctor" in capsys.readouterr().err
+
+    async def stopped(_command):
+        raise FileNotFoundError("socket")
+
+    monkeypatch.setattr("viska_server.cli.request", stopped)
+    assert main(["selftest"]) == 2
+    assert "not running" in capsys.readouterr().err
+
+
 def test_segment_exact_samples():
     segmenter = Segmenter(lambda _: [{"start": 0, "end": 15 * 16000}, {"start": 16 * 16000, "end": 18 * 16000}])
     segments = segmenter.push(np.zeros(18 * 16000, dtype=np.float32))
@@ -295,6 +376,42 @@ def test_http_upload_and_prompt(client, monkeypatch):
     response = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"test", "audio/wav")}, data={"language": "sv", "proofread": "intuitive", "prompt": "follow style"})
     assert response.json() == {"text": "Corrected", "raw": "words 16000"}
     assert client.fake.calls[-1][-1] == "follow style"
+
+
+@pytest.mark.parametrize("response_format", ["json", "text", "verbose_json"])
+def test_openai_response_formats(client, monkeypatch, response_format):
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: np.zeros(32000, dtype=np.float32))
+    result = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("tone.wav", b"test", "audio/wav")}, data={"language": "en", "model": "whisper-1", "response_format": response_format, "temperature": "0.3"})
+    assert result.status_code == 200
+    if response_format == "json":
+        assert result.json() == {"text": "words 32000"}
+    elif response_format == "text":
+        assert result.text == "words 32000"
+        assert result.headers["content-type"].startswith("text/plain")
+    else:
+        assert result.json() == {"task": "transcribe", "language": "en", "duration": 2.0, "text": "words 32000"}
+    assert "whisper-medium-en-ct2" in client.app.state.scheduler.models
+
+
+def test_openai_prompt_reaches_engine_and_is_limited(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: np.zeros(16000, dtype=np.float32))
+    engine = client.app.state.scheduler.models["kb-whisper-medium-ct2"].engine
+    original = engine.transcribe
+
+    def capture(audio, lang, initial_prompt=""):
+        seen.append(initial_prompt)
+        return original(audio, lang, initial_prompt)
+
+    engine.transcribe = capture
+    def upload(prompt):
+        return client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"test")}, data={"prompt": prompt})
+
+    assert upload("x" * 600).status_code == 200
+    assert seen[-1] == "x" * 600
+    # A longer recogniser prompt keeps its tail, as OpenAI does, instead of failing.
+    assert upload("y" + "x" * 600).status_code == 200
+    assert seen == ["x" * 600, "x" * 600]
 
 
 def test_http_upload_size_enforced(client, monkeypatch):
@@ -888,3 +1005,38 @@ def test_proofread_timeout_keeps_the_provider_usable(settings, installed_models)
         assert results[0]["warning"] == "proofread_timeout"
         assert results[1]["proofread_applied"] is True and results[1]["warning"] is None
         assert not provider.client.is_closed
+
+
+def test_upload_prompt_is_the_proofreading_prompt_with_proofread(settings, installed_models):
+    """Viska clients send their proofreading prompt as `prompt` (0.3.0 review)."""
+    seen = []
+
+    class Engine(FakeEngine):
+        def transcribe(self, audio, lang, initial_prompt=""):
+            seen.append(initial_prompt)
+            return super().transcribe(audio, lang, initial_prompt)
+
+    provider = FakeProvider()
+    long_prompt = "Rätta bara stavfel. " * 60  # 1,200 characters: above the ASR tail, below max_prompt_chars
+    import io
+    import wave
+
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wave_file:
+        wave_file.setnchannels(1)
+        wave_file.setsampwidth(2)
+        wave_file.setframerate(16000)
+        wave_file.writeframes(bytes(16000 * 2))
+    wav = output.getvalue()
+    with TestClient(create_app(settings, Scheduler(settings, factory=Engine), provider, control_socket=False)) as http:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        response = http.post("/v1/audio/transcriptions", headers=headers, files={"file": ("a.wav", wav, "audio/wav")},
+                             data={"language": "sv", "proofread": "intuitive", "prompt": long_prompt})
+        assert response.status_code == 200
+        assert provider.calls[-1][2] == long_prompt
+        assert seen[-1] == ""
+        response = http.post("/v1/audio/transcriptions", headers=headers, files={"file": ("a.wav", wav, "audio/wav")},
+                             data={"language": "sv", "prompt": "x" * 700 + "KB-Whisper"})
+        assert response.status_code == 200
+        assert seen[-1].endswith("KB-Whisper") and len(seen[-1]) == 600
+        assert len(provider.calls) == 1
