@@ -184,8 +184,9 @@ def format_status(data: dict[str, Any]) -> str:
         "",
         "Models",
     ]
+    on_cpu = data["device"] == "cpu"
     for model_id, row in data["models"].items():
-        state = _MODEL_STATES.get(row["state"], row["state"])
+        state = "loaded" if on_cpu and row["state"] == "gpu" else _MODEL_STATES.get(row["state"], row["state"])
         details = [state]
         if row["vram_mb"] is not None:
             details.append(f"{row['vram_mb']} MB VRAM")
@@ -198,6 +199,7 @@ def format_status(data: dict[str, Any]) -> str:
     lines += [
         "",
         "GPU memory",
+        "  Not used: the server runs on the CPU" if on_cpu else
         f"  {mb(vram['free_mb'])} free of {mb(vram['total_mb'])}; budget {data['gpu_budget_mb']} MB, reserve {data['reserve_mb']} MB",
         "",
         "Languages",
@@ -279,7 +281,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"viska-server: selftest failed ({result.get('error_class', 'Error')}): {result.get('error', 'unknown')}. {selftest_advice(result)}", file=sys.stderr)
                 return 1
             print(f"Model: {result['model']}  Device: {result['device']}  Compute type: {result['compute_type']}")
-            print(f"Load: {result['load_seconds']} s  Inference: {result['inference_seconds']} s  VRAM after load: {result['vram_after_load_mb'] if result['vram_after_load_mb'] is not None else 'n/a'} MB")
+            vram = f"  VRAM after load: {result['vram_after_load_mb']} MB" if result["vram_after_load_mb"] is not None else ""
+            print(f"Load: {result['load_seconds']} s  Inference: {result['inference_seconds']} s{vram}")
             print("OK")
         elif command == "config":
             if action == "check":

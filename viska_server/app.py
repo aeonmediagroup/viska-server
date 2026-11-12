@@ -449,6 +449,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                     elif kind == "end":
                         if not started:
                             raise ValueError("end before start")
+                        ended = time.monotonic()
                         if "proofread" in data:
                             mode = data["proofread"]
                             if mode not in ("off", "intuitive"):
@@ -478,7 +479,12 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                             if len(tail) >= 0.3 * SAMPLE_RATE:
                                 processed.append(await schedule.transcribe(start_model, tail, lang, session, " ".join(processed)[-200:]))
                             raw = " ".join(part for part in processed if part).strip()
+                        finishing_ms = int((time.monotonic() - ended) * 1000) if raw is not None else 0
                         result = await pipeline(audio, end_lang, mode, end_prompt, config, session, raw, start_model if end_lang == lang else None, session_provider, session_proof_available)
+                        if raw is not None:
+                            # Progressive: the recogniser's share of the wait is what remained after `end`.
+                            result["timings"]["asr_ms"] += finishing_ms
+                            result["timings"]["total_ms"] += finishing_ms
                         await ws.send_json({"type": "result", **result})
                         await ws.close(code=1000)
                         return

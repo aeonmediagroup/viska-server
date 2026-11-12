@@ -2,11 +2,15 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## [0.3.0] - 2026-11-12
 
 ### Added
-- Readable operational status with `--json`, a scheduler-backed `selftest`, and an installation inference gate.
-- OpenAI-compatible transcription response formats, ASR prompt and unknown-model fallback.
+- `viska-server status` is readable: which models are on the GPU, parked in RAM or missing, GPU memory, the model each language uses, whether proofreading works and what to do if not, limits, recent error codes and updates. `status --json` prints the raw data.
+- `viska-server selftest` loads the model through the running service and transcribes generated audio. The installer runs it and fails with a clear message when the service is installed but cannot transcribe.
+- `POST /v1/audio/transcriptions` works with other OpenAI-compatible clients: any `model` name, `response_format` `json`, `text` or `verbose_json`, and `prompt` as the recogniser's prompt. With Viska's `proofread=intuitive`, `prompt` remains the client's proofreading prompt.
+
+### Changed
+- Progressive results report how long the recogniser needed after the client stopped, instead of 0 ms.
 
 ## [0.2.3] - 2026-11-10
 

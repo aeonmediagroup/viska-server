@@ -38,7 +38,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.2.3** (to tell it apart
+- Python package `viska_server`, distribution `viska-server`, version **0.3.0** (to tell it apart
   from viska_remote 0.1.x). Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
@@ -67,7 +67,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.2.3","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt","progressive"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.3.0","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt","progressive"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
