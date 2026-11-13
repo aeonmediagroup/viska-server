@@ -42,6 +42,10 @@ For Intuitive proofreading, a client-supplied prompt takes precedence when `allo
 
 **Progressive transcription is off by default.** Enable `[server] progressive = true` only if clients benefit from partial updates while speaking. When a client opts in, the server segments audio at pauses and emits ordered partials; this uses additional GPU time and may change text at segment boundaries. The final text is proofread once. Switching language at `end` retranscribes the complete audio.
 
+## WebSocket Opus audio
+
+When ffmpeg is installed, `/health` lists `opus` and Viska Voice sends its audio as an Ogg Opus stream instead of PCM16, about a tenth of the data. Other clients keep sending PCM16. The protocol is in `docs/HOST_PROTOCOL.md` ("Extensions in 0.8.1").
+
 ## Pairing and network exposure
 
 Pair Viska Voice by scanning the QR code from `sudo viska-server pair`. Paste its pairing link into Viska Desktop's remote host field. Treat the link like a password; rotate the token to invalidate old pairings (`sudo viska-server token rotate`). The service listens on `127.0.0.1:8765` by default. For private access, use **Tailscale serve** and do not expose port 8765. For public access, terminate HTTPS using **Caddy** and configure the trusted hostname; limit upload bodies and redact the `token` query parameter from proxy logs. `/health` is the only unauthenticated endpoint. Never publish the administrative Unix socket.

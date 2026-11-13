@@ -4,6 +4,9 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+### Added
+- Opus audio over the WebSocket: when ffmpeg is installed, `/health` lists `opus` and a client may send its audio as an Ogg Opus stream (`"codec":"opus"` in `start`), about a tenth of the data of PCM16. The server decodes it as it arrives, so progressive transcription and the length limit work as before. Clients without Opus keep sending PCM16.
+
 ### Changed
 - `/health` lists `client_prompt` among the features only when `allow_client_prompt` is on, so a client knows beforehand whether its own proofreading or translation prompt will be used.
 

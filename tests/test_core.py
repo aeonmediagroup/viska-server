@@ -1,6 +1,7 @@
 """No GPU or external provider is needed for core contract checks."""
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -87,7 +88,7 @@ def test_health_and_auth(client):
 def test_ws_messages(client):
     with client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
         ws.send_json({"type": "start", "lang": "sv", "proofread": "intuitive", "prompt": "custom"})
-        assert ws.receive_json() == {"type": "ready", "progressive": False, "max_audio_seconds": 600}
+        assert ws.receive_json() == {"type": "ready", "progressive": False, "max_audio_seconds": 600, "codec": "pcm16"}
         ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
         ws.send_json({"type": "end"})
         result = ws.receive_json()
@@ -266,7 +267,7 @@ async def test_reload_keeps_inflight_snapshot(settings, installed_models):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(module, "build", lambda _: FakeProvider())
             await client.app.state.reload(swapped)
-        assert client.get("/health").json()["features"] == ["client_prompt", "progressive"]
+        assert client.get("/health").json()["features"] == ["client_prompt", "progressive"] + (["opus"] if shutil.which("ffmpeg") else [])
         assert client.get("/health").json()["proofread_reason"] == "disabled"
     assert original is build
 
@@ -439,7 +440,7 @@ def test_progressive_lang_override_retranscribes_whole(monkeypatch, settings, in
         client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws,
     ):
             ws.send_json({"type": "start", "lang": "sv", "progressive": True})
-            assert ws.receive_json() == {"type": "ready", "progressive": True, "max_audio_seconds": 600}
+            assert ws.receive_json() == {"type": "ready", "progressive": True, "max_audio_seconds": 600, "codec": "pcm16"}
             ws.send_bytes(np.zeros(16000, dtype="<i2").tobytes())
             ws.send_json({"type": "end", "lang": "en"})
             result = ws.receive_json()

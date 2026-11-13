@@ -119,8 +119,10 @@ These fields are additive. Older clients may omit them, and clients must ignore 
 fields or message types they do not recognize.
 
 - `/health` includes `"features":["client_prompt", "progressive"]` when the host allows
-  progressive transcription, or `"features":["client_prompt"]` otherwise. `client_prompt`
-  advertises protocol support, not permission to use custom prompts.
+  progressive transcription, or `"features":["client_prompt"]` otherwise. Since Viska 0.8.1
+  and Viska Server 0.3.1, `client_prompt` is listed only when the host will use a client
+  prompt (`host_allow_client_prompt` / `allow_client_prompt` is on), so a client knows
+  beforehand whether its own proofreading or translation prompt applies.
 - WS `start` accepts optional `"prompt":"..."` and `"progressive":true`. WS `end` accepts
   `"prompt":"..."`, replacing any prompt from `start`. Multipart POST accepts `prompt`.
   Prompts must be strings of at most 4,000 characters; otherwise `bad_request`. A nonempty
@@ -140,3 +142,22 @@ fields or message types they do not recognize.
   600 ms after 15 seconds, and force a cut by 30 seconds. Cuts do not overlap. The tail is
   transcribed at `end`; a language change at `end` causes the full audio to be transcribed
   with the new language instead. Cancel discards pending results.
+
+## Extensions in 0.8.1: Opus audio
+
+Optional, and offered by Viska Server only (the Desktop host does not offer it).
+
+- `/health` lists `"opus"` in `features` when the host can decode it (Viska Server: when
+  ffmpeg is installed).
+- WS `start` accepts `"codec":"pcm16"` (the default, also when the field is missing) or
+  `"codec":"opus"`. Any other value, or `opus` on a host that cannot decode it, gives
+  `bad_request` with `unsupported codec`. `ready` includes the chosen `codec`.
+- With `opus` the binary frames carry consecutive parts of one continuous mono Ogg Opus stream
+  (RFC 7845): the `OpusHead` page, the `OpusTags` page, then audio pages, split at arbitrary
+  frame boundaries. Do not send bare Opus packets or a new stream per frame. A retry on a new
+  connection sends the whole stream again from `OpusHead`. Send `end` after the last page.
+- The host decodes to 16 kHz mono PCM16 before transcription; progressive transcription and
+  `max_audio_seconds` work on the decoded audio. The compressed payload is limited to
+  `max_audio_seconds * 16000` bytes (`too_long`). A stream that yields no audio gives
+  `bad_request` with `invalid audio`.
+- Clients fall back to PCM16 when `opus` is not listed.

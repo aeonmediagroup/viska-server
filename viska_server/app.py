@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import re
+import shutil
 import subprocess
 import time
 from collections import defaultdict, deque
@@ -25,6 +26,7 @@ from .asr import SAMPLE_RATE, pcm16_to_float32, resolve_device
 from .catalog import catalog, installed
 from .config import Settings, root_path
 from .control import Control
+from .opusstream import OpusStreamDecoder
 from .progressive import Segmenter
 from .proofread import ProofreadTimeout, build
 from .scheduler import NotReady, Resident, Scheduler
@@ -72,7 +74,7 @@ def decode_audio(data: bytes, max_seconds: int = 600) -> np.ndarray:
         while len(pcm) <= limit:
             if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
                 raise subprocess.TimeoutExpired(command, 120)
-            chunk = process.stdout.read1(min(65536, limit + 4 - len(pcm)))
+            chunk = process.stdout.read1(min(65536, limit + 4 - len(pcm)))  # type: ignore[attr-defined]
             if not chunk:
                 break
             pcm.extend(chunk)
@@ -304,7 +306,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             install_profile = ""
         if device == "cuda" and (current.device == "rocm" or "ACCEL=rocm" in install_profile.splitlines()):
             device = "rocm"
-        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else [])}
+        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else [])}
         if not available:
             result["proofread_reason"] = proof_status()["reason"]
         return result
@@ -369,8 +371,42 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         progressive_backlog: deque[tuple[np.ndarray, bool]] = deque()
         progressive_cancel = asyncio.Event()
         progressive_saturated = False
+        codec = "pcm16"
+        decoder: OpusStreamDecoder | None = None
+        compressed_bytes = 0
+
+        async def accept_pcm(frame: bytes) -> bool:
+            nonlocal progressive_job, progressive_saturated
+            buf.extend(frame)
+            if len(buf) > config.max_audio_seconds * SAMPLE_RATE * 2:
+                await error("too_long", "audio exceeds limit", max_audio_seconds=config.max_audio_seconds)
+                return False
+            if granted and segmenter and not progressive_saturated:
+                progressive_pending.extend(frame)
+                if len(progressive_pending) < 2 * SAMPLE_RATE * 2:
+                    return True
+                segments = await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending))
+                progressive_pending.clear()
+                if len(progressive_backlog) + len(segments) > 8:
+                    progressive_saturated = True
+                    progressive_backlog.clear()
+                    progressive_cancel.set()
+                else:
+                    progressive_backlog.extend(segments)
+                if progressive_job is not None and progressive_job.done():
+                    progressive_job.result()
+                    progressive_job = None
+                if progressive_job is None and progressive_backlog:
+                    segment, reset = progressive_backlog.popleft()
+                    progressive_job = asyncio.create_task(progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel))
+                    segment_tasks.add(progressive_job)
+                    progressive_job.add_done_callback(segment_tasks.discard)
+            return True
+
         try:
             while True:
+                if decoder is not None and not decoder.accepted:
+                    return
                 try:
                     msg = await asyncio.wait_for(ws.receive(), min(config.idle_timeout, max(0.001, 660 - (time.monotonic() - begun))))
                 except asyncio.TimeoutError:
@@ -383,30 +419,20 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                     if not started:
                         await error("bad_request", "audio before start")
                         return
-                    buf.extend(frame)
-                    if len(buf) > config.max_audio_seconds * SAMPLE_RATE * 2:
-                        await error("too_long", "audio exceeds limit", max_audio_seconds=config.max_audio_seconds)
-                        return
-                    if granted and segmenter and not progressive_saturated:
-                        progressive_pending.extend(frame)
-                        if len(progressive_pending) < 2 * SAMPLE_RATE * 2:
-                            continue
-                        segments = await asyncio.get_running_loop().run_in_executor(io, segmenter.push, pcm16_to_float32(progressive_pending))
-                        progressive_pending.clear()
-                        if len(progressive_backlog) + len(segments) > 8:
-                            progressive_saturated = True
-                            progressive_backlog.clear()
-                            progressive_cancel.set()
-                        else:
-                            progressive_backlog.extend(segments)
-                        if progressive_job is not None and progressive_job.done():
-                            progressive_job.result()
-                            progressive_job = None
-                        if progressive_job is None and progressive_backlog:
-                            segment, reset = progressive_backlog.popleft()
-                            progressive_job = asyncio.create_task(progressive_decode(ws, start_model, lang, segment, processed, session, reset, progressive_cancel))
-                            segment_tasks.add(progressive_job)
-                            progressive_job.add_done_callback(segment_tasks.discard)
+                    if decoder is None:
+                        if not await accept_pcm(frame):
+                            return
+                    else:
+                        compressed_bytes += len(frame)
+                        if compressed_bytes > config.max_audio_seconds * SAMPLE_RATE:
+                            await error("too_long", "audio exceeds limit", max_audio_seconds=config.max_audio_seconds)
+                            return
+                        try:
+                            await decoder.write(frame)
+                        except (BrokenPipeError, ConnectionError, OSError):
+                            if not buf:
+                                await error("bad_request", "invalid audio")
+                                return
                     continue
                 if progressive_job is not None and progressive_job.done():
                     progressive_job.result()
@@ -432,6 +458,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                         mode = data.get("proofread") or "off"
                         if mode not in ("off", "intuitive") or data.get("sample_rate", SAMPLE_RATE) != SAMPLE_RATE:
                             raise ValueError("invalid start")
+                        codec = data.get("codec", "pcm16")
+                        if codec not in ("pcm16", "opus") or (codec == "opus" and not shutil.which("ffmpeg")):
+                            raise ValueError("unsupported codec")
                         start_prompt = data.get("prompt")
                         if start_prompt is not None and (not isinstance(start_prompt, str) or len(start_prompt) > config.proofread["max_prompt_chars"]):
                             raise ValueError("invalid prompt")
@@ -439,8 +468,10 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                         start_model = model_id
                         started = True
                         granted = bool(data.get("progressive") is True and config.server["progressive"])
+                        if codec == "opus":
+                            decoder = await OpusStreamDecoder.start(accept_pcm)
                         schedule.prefetch(model_id)
-                        await ws.send_json({"type": "ready", "progressive": granted, "max_audio_seconds": config.max_audio_seconds})
+                        await ws.send_json({"type": "ready", "progressive": granted, "max_audio_seconds": config.max_audio_seconds, "codec": codec})
                     elif kind == "cancel":
                         progressive_cancel.set()
                         progressive_backlog.clear()
@@ -450,6 +481,13 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                         if not started:
                             raise ValueError("end before start")
                         ended = time.monotonic()
+                        if decoder is not None:
+                            decoded = await decoder.finish(timeout=30)
+                            if not decoder.accepted:
+                                return
+                            if not decoded and not buf:
+                                await error("bad_request", "invalid audio")
+                                return
                         if "proofread" in data:
                             mode = data["proofread"]
                             if mode not in ("off", "intuitive"):
@@ -506,6 +544,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             except Exception:  # noqa: BLE001, S110 - disconnected socket
                 pass
         finally:
+            if decoder is not None:
+                decoder.close()
+                await decoder.process.wait()
             progressive_cancel.set()
             progressive_backlog.clear()
             try:

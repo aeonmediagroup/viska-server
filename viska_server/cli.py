@@ -384,10 +384,10 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "update":
             root_required()
             if args.check:
-                result = subprocess.run(["viska-server-updater", "--check"], capture_output=True, text=True, timeout=120, check=False)
-                if result.returncode not in (0, 10):
-                    raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
-                print(result.stdout.strip() if result.returncode == 10 else (result.stdout.strip() or "No update available"))
+                update_check = subprocess.run(["viska-server-updater", "--check"], capture_output=True, text=True, timeout=120, check=False)
+                if update_check.returncode not in (0, 10):
+                    raise subprocess.CalledProcessError(update_check.returncode, update_check.args, update_check.stdout, update_check.stderr)
+                print(update_check.stdout.strip() if update_check.returncode == 10 else (update_check.stdout.strip() or "No update available"))
             else:
                 marker = root_path("/run/viska-server-update.manual")
                 marker.write_text("\n")
