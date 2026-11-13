@@ -271,6 +271,16 @@ async def test_reload_keeps_inflight_snapshot(settings, installed_models):
     assert original is build
 
 
+def test_health_lists_client_prompt_only_when_allowed(settings, installed_models):
+    from dataclasses import replace
+
+    closed = replace(settings, proofread=settings.proofread | {"allow_client_prompt": False})
+    with TestClient(create_app(closed, Scheduler(closed, factory=FakeEngine), FakeProvider(), control_socket=False)) as client:
+        assert "client_prompt" not in client.get("/health").json()["features"]
+    with TestClient(create_app(settings, Scheduler(settings, factory=FakeEngine), FakeProvider(), control_socket=False)) as client:
+        assert "client_prompt" in client.get("/health").json()["features"]
+
+
 def test_catalog_has_verified_ct2_records():
     from viska_server.catalog import catalog
     records = catalog()
