@@ -40,7 +40,7 @@ def test_health_opus_availability(settings, installed_models, monkeypatch):
         monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
         assert client.get("/health").json()["features"] == ["client_prompt", "progressive", "opus", "meetings", "diarize"]
         monkeypatch.setattr(module.shutil, "which", lambda name: None)
-        assert client.get("/health").json()["features"] == ["client_prompt", "progressive", "meetings", "diarize"]
+        assert client.get("/health").json()["features"] == ["client_prompt", "progressive"]
     monkeypatch.setattr(module.shutil, "which", original)
 
 

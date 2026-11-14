@@ -4,8 +4,10 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-14
+
 ### Added
-- **Meetings and interviews with speakers.** `POST /v1/meetings` takes a recording as the raw request body (any format ffmpeg reads; `language`, `num_speakers` and `diarize` in the query string), transcribes it in two-minute chunks at lower priority than live dictation and labels the speakers with sherpa-onnx (pyannote segmentation 3.0 and NeMo TitaNet Small, downloaded once, about 47 MB) on the CPU. Poll `GET /v1/meetings/{id}`, cancel with `DELETE`. `/health` lists `meetings` and `diarize`. Configure under `[meetings]`. The diarization module is synced from Viska Desktop.
+- **Meetings and interviews with speakers.** `POST /v1/meetings` takes a recording as the raw request body (any format ffmpeg reads; `language`, `num_speakers` and `diarize` in the query string), transcribes it in two-minute chunks at lower priority than live dictation and labels the speakers with sherpa-onnx (pyannote segmentation 3.0 and NeMo TitaNet Small, downloaded once, about 47 MB) on the CPU. Poll `GET /v1/meetings/{id}`, cancel with `DELETE`. Needs ffmpeg; `/health` lists `meetings` and `diarize` when it is there. Configure under `[meetings]`. The diarization module is synced from Viska Desktop.
 - Opus audio over the WebSocket: when ffmpeg is installed, `/health` lists `opus` and a client may send its audio as an Ogg Opus stream (`"codec":"opus"` in `start`), about a tenth of the data of PCM16. The server decodes it as it arrives, so progressive transcription and the length limit work as before. Clients without Opus keep sending PCM16.
 
 ### Changed

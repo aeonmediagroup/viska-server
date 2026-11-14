@@ -125,7 +125,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     meeting_dir = root_path(STATE) / "meetings"
 
     def meetings_available() -> bool:
-        if not current.meetings["enabled"]:
+        # Meeting files are decoded with ffmpeg; without it every job would fail.
+        if not current.meetings["enabled"] or shutil.which("ffmpeg") is None:
             return False
         try:
             import sherpa_onnx  # noqa: F401
