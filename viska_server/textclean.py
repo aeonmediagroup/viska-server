@@ -1,7 +1,8 @@
 """Transcript clean-up mirrored from Viska (viska/core/engines/base.py).
 
 Non-speech annotations are stripped and known subtitle/outro hallucinations
-are dropped when they form whole leading/trailing segments.
+are dropped when they form whole leading/trailing segments or a whole
+first/last sentence of one.
 """
 
 from __future__ import annotations
@@ -39,15 +40,38 @@ def _patterns() -> tuple[re.Pattern[str], ...]:
 
 
 def _is_hallucination(text: str) -> bool:
-    stripped = text.strip(_EDGE_PUNCTUATION)
+    stripped = strip_non_speech(text).strip(_EDGE_PUNCTUATION)
     return bool(stripped) and any(p.fullmatch(stripped) for p in _patterns())
+
+
+def _is_junk(text: str) -> bool:
+    return not strip_non_speech(text).strip(_EDGE_PUNCTUATION) or _is_hallucination(text)
+
+
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _strip_edge_sentences(text: str, *, leading: bool) -> str:
+    parts = _SENTENCE_BREAK.split(text.strip())
+    if len(parts) < 2:
+        return text
+    index = 0 if leading else -1
+    changed = False
+    while len(parts) > 1 and _is_hallucination(parts[index]):
+        parts.pop(index)
+        changed = True
+    return " ".join(parts) if changed else text
 
 
 def join_segments(texts: list[str]) -> str:
     """Drop edge hallucinations, join, and strip non-speech (like Viska)."""
     start, end = 0, len(texts)
-    while start < end and _is_hallucination(texts[start]):
+    while start < end and _is_junk(texts[start]):
         start += 1
-    while end > start and _is_hallucination(texts[end - 1]):
+    while end > start and _is_junk(texts[end - 1]):
         end -= 1
-    return strip_non_speech(" ".join(texts[start:end]))
+    kept = list(texts[start:end])
+    if kept:
+        kept[0] = _strip_edge_sentences(kept[0], leading=True)
+        kept[-1] = _strip_edge_sentences(kept[-1], leading=False)
+    return strip_non_speech(" ".join(kept))

@@ -10,6 +10,9 @@ All notable changes to Viska Server are documented here. This project follows [K
 ### Changed
 - `/health` lists `client_prompt` among the features only when `allow_client_prompt` is on, so a client knows beforehand whether its own proofreading or translation prompt will be used.
 
+### Fixed
+- Invented subtitle lines are also removed when Whisper glues them onto real text as the first or last sentence ("… vi ses. Uppdrag granskning."), and an empty `<|nospeech|>` segment at the edge no longer shields one. The shared list now includes "Uppdrag granskning" and bare subtitle web addresses.
+
 ## [0.3.0] - 2026-11-12
 
 ### Added
