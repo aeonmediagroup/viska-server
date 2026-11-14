@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import os
 import tarfile
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,10 +58,15 @@ def _download(
     try:
         with NamedTemporaryFile(dir=destination.parent, prefix=".download-", delete=False) as temp:
             path = Path(temp.name)
-            with urllib.request.urlopen(url, timeout=120) as source:
+            # httpx carries its own CA bundle (certifi); urllib in a frozen Windows or macOS
+            # app has no usable trust store and fails certificate verification.
+            import httpx
+
+            with httpx.stream("GET", url, timeout=120, follow_redirects=True) as response:
+                response.raise_for_status()
                 remaining = size
                 checksum = hashlib.sha256()
-                while chunk := source.read(min(1048576, remaining + 1)):
+                for chunk in response.iter_bytes(1048576):
                     if cancelled and cancelled():
                         return
                     remaining -= len(chunk)
