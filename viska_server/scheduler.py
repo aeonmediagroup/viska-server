@@ -49,7 +49,7 @@ class Scheduler:
         self.models: dict[str, Resident] = {}
         self._lock = asyncio.Lock()
         self._turn = asyncio.Condition()
-        self._waiting: deque[tuple[object, str, object]] = deque()
+        self._waiting: deque[tuple[object, str, object, bool]] = deque()
         self._active = False
         self._prefetch: deque[str] = deque()
         self._prefetch_worker: asyncio.Task[Any] | None = None
@@ -148,7 +148,7 @@ class Scheduler:
 
     async def _evict(self, model_id: str, park: bool = False) -> None:
         resident = self.models[model_id]
-        if resident.leases or any(m == model_id for _, m, _ in self._waiting):
+        if resident.leases or any(m == model_id for _, m, _, _ in self._waiting):
             raise NotReady("busy")
         try:
             if park:
@@ -196,7 +196,7 @@ class Scheduler:
             def fits() -> bool:
                 return device_ok() and budget_ok()
 
-            for key in sorted((k for k, v in self.models.items() if k not in (home, model_id) and v.state == "gpu" and not v.leases and not any(m == k for _, m, _ in self._waiting)), key=lambda k: self.models[k].last_use):
+            for key in sorted((k for k, v in self.models.items() if k not in (home, model_id) and v.state == "gpu" and not v.leases and not any(m == k for _, m, _, _ in self._waiting)), key=lambda k: self.models[k].last_use):
                 if fits():
                     break
                 await self._evict(key)
@@ -205,7 +205,7 @@ class Scheduler:
                 if settings.memory["keep_home_on_gpu"] and device_ok():
                     keep_home = True
                     log.info("budget_exceeded_keep_home model=%s", model_id)
-                elif not self.models[home].leases and not any(m == home for _, m, _ in self._waiting):
+                elif not self.models[home].leases and not any(m == home for _, m, _, _ in self._waiting):
                     if settings.memory["keep_home_on_gpu"]:
                         log.warning("home_parked_gpu_full model=%s", model_id)
                     parked = sum(v.state == "cpu_parked" for v in self.models.values())
@@ -253,21 +253,24 @@ class Scheduler:
                 raise NotReady("model load failed") from exc
 
     @asynccontextmanager
-    async def infer(self, model_id: str, session: object | None = None) -> AsyncIterator[Any]:
+    async def infer(self, model_id: str, session: object | None = None, *, low_priority: bool = False) -> AsyncIterator[Any]:
         marker = session or object()
         async with self._turn:
             if len(self._waiting) >= 32:
                 raise NotReady("busy")
-            ticket = (marker, model_id, object())
+            ticket = (marker, model_id, object(), low_priority)
             self._waiting.append(ticket)
             self.queue_max = max(self.queue_max, len(self._waiting))
             try:
                 while True:
-                    waiting_other = any(mid != self._last_model for _, mid, _ in self._waiting)
-                    preferred = self._last_model if self._streak < 2 and any(mid == self._last_model for _, mid, _ in self._waiting) else None
+                    waiting_other = any(mid != self._last_model for _, mid, _, _ in self._waiting)
+                    preferred = self._last_model if self._streak < 2 and any(mid == self._last_model for _, mid, _, _ in self._waiting) else None
                     if self._streak >= 2 and waiting_other:
-                        preferred = next(mid for _, mid, _ in self._waiting if mid != self._last_model)
-                    candidates = [job for job in self._waiting if preferred is None or job[1] == preferred]
+                        preferred = next(mid for _, mid, _, _ in self._waiting if mid != self._last_model)
+                    # Live dictation takes precedence even across model preferences.
+                    live = [job for job in self._waiting if not job[3]]
+                    pool = live or list(self._waiting)
+                    candidates = [job for job in pool if preferred is None or job[1] == preferred] or pool
                     first = min(candidates, key=lambda job: self._last_session.get(job[0], -1)) is ticket
                     if not self._active and first:
                         self._waiting.remove(ticket)
@@ -333,6 +336,18 @@ class Scheduler:
                     except Exception as retry:
                         self._fatal(retry)
                         raise NotReady("insufficient_gpu_memory") from retry
+                raise
+            finally:
+                self.job_audio_seconds = 0
+
+    async def transcribe_segments(self, model_id: str, audio: np.ndarray, language: str | None,
+                                  session: object | None = None) -> list[tuple[float, float, str]]:
+        async with self.infer(model_id, session, low_priority=True) as engine:
+            self.job_audio_seconds = len(audio) / 16000
+            try:
+                return list(await self._call(engine.transcribe_segments, audio, language))
+            except Exception as exc:
+                self._fatal(exc)
                 raise
             finally:
                 self.job_audio_seconds = 0

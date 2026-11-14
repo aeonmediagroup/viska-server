@@ -5,9 +5,11 @@ All notable changes to Viska Server are documented here. This project follows [K
 ## [Unreleased]
 
 ### Added
+- **Meetings and interviews with speakers.** `POST /v1/meetings` takes a recording as the raw request body (any format ffmpeg reads; `language`, `num_speakers` and `diarize` in the query string), transcribes it in two-minute chunks at lower priority than live dictation and labels the speakers with sherpa-onnx (pyannote segmentation 3.0 and NeMo TitaNet Small, downloaded once, about 47 MB) on the CPU. Poll `GET /v1/meetings/{id}`, cancel with `DELETE`. `/health` lists `meetings` and `diarize`. Configure under `[meetings]`. The diarization module is synced from Viska Desktop.
 - Opus audio over the WebSocket: when ffmpeg is installed, `/health` lists `opus` and a client may send its audio as an Ogg Opus stream (`"codec":"opus"` in `start`), about a tenth of the data of PCM16. The server decodes it as it arrives, so progressive transcription and the length limit work as before. Clients without Opus keep sending PCM16.
 
 ### Changed
+- **Progressive transcription is on by default.** Measured with Viska Desktop on Swedish dictations of about two minutes, it lowered word errors (8.4 % against 10.8 %) and left about a second to wait after stop. `[server] progressive = false` refuses it.
 - `/health` lists `client_prompt` among the features only when `allow_client_prompt` is on, so a client knows beforehand whether its own proofreading or translation prompt will be used.
 
 ### Fixed

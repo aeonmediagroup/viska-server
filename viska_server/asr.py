@@ -72,3 +72,26 @@ class WhisperEngine:
             closer = getattr(segments, "close", None)
             if closer:
                 closer()
+
+    def transcribe_segments(self, audio: np.ndarray, language: str | None) -> list[tuple[float, float, str]]:
+        """Transcribe a meeting chunk without carrying context across utterances."""
+        from .textclean import _is_junk, _strip_edge_sentences, strip_non_speech
+
+        source, _ = self.model.transcribe(audio, language=language, beam_size=5,
+                                          vad_filter=True, condition_on_previous_text=False)
+        try:
+            segments = [(float(part.start), float(part.end), str(part.text).strip()) for part in source]
+        finally:
+            closer = getattr(source, "close", None)
+            if closer:
+                closer()
+        while segments and _is_junk(segments[0][2]):
+            segments.pop(0)
+        while segments and _is_junk(segments[-1][2]):
+            segments.pop()
+        if segments:
+            a, b, text = segments[0]
+            segments[0] = (a, b, _strip_edge_sentences(text, leading=True))
+            a, b, text = segments[-1]
+            segments[-1] = (a, b, _strip_edge_sentences(text, leading=False))
+        return [(a, b, strip_non_speech(text)) for a, b, text in segments if not _is_junk(text)]

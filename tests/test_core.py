@@ -267,7 +267,7 @@ async def test_reload_keeps_inflight_snapshot(settings, installed_models):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(module, "build", lambda _: FakeProvider())
             await client.app.state.reload(swapped)
-        assert client.get("/health").json()["features"] == ["client_prompt", "progressive"] + (["opus"] if shutil.which("ffmpeg") else [])
+        assert client.get("/health").json()["features"] == ["client_prompt", "progressive"] + (["opus"] if shutil.which("ffmpeg") else []) + ["meetings", "diarize"]
         assert client.get("/health").json()["proofread_reason"] == "disabled"
     assert original is build
 
@@ -776,11 +776,18 @@ def test_progressive_partial_sequence_and_io_executor(settings, installed_models
     assert names and all("viska-io" in name for name in names)
 
 
-def test_progressive_denied_when_server_disabled(client):
-    with client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
+def test_progressive_denied_when_server_disabled(settings, installed_models):
+    from dataclasses import replace
+    config = replace(settings, server=settings.server | {"progressive": False})
+    with TestClient(create_app(config, Scheduler(config, factory=FakeEngine), FakeProvider(), control_socket=False)) as client, \
+            client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
         ws.send_json({"type": "start", "progressive": True})
         assert ws.receive_json()["progressive"] is False
         ws.send_json({"type": "cancel"})
+
+
+def test_progressive_is_on_by_default():
+    assert Settings().server["progressive"] is True
 
 
 def test_progressive_cancel_discards_queued_segments(settings, installed_models, monkeypatch):

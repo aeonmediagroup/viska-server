@@ -35,12 +35,13 @@ class Settings:
     token: str = ""
     ollama_api_key: str = ""
     openai_api_key: str = ""
-    server: dict[str, Any] = field(default_factory=lambda: {"host": "127.0.0.1", "port": 8765, "public_url": "", "max_sessions": 4, "progressive": False})
+    server: dict[str, Any] = field(default_factory=lambda: {"host": "127.0.0.1", "port": 8765, "public_url": "", "max_sessions": 4, "progressive": True})
     languages: dict[str, str] = field(default_factory=lambda: {"sv": "kb-whisper-medium-ct2", "en": "whisper-medium-en-ct2", "auto": ""})
     memory: dict[str, Any] = field(default_factory=lambda: {"home_model": "kb-whisper-medium-ct2", "gpu_budget_mb": 1500, "keep_home_on_gpu": True, "reserve_mb": 512, "unload_after_minutes": 30, "return_home_after_minutes": 10, "max_parked_models": 1})
     device_config: dict[str, Any] = field(default_factory=lambda: {"device": "auto", "compute_type": "auto", "gpu_index": 0})
     proofread: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "provider": "ollama_cloud", "model": "", "base_url": "", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0, "allow_client_prompt": True, "max_prompt_chars": 4000, "local_vram_mb": 0})
     limits: dict[str, Any] = field(default_factory=lambda: {"max_audio_seconds": 600, "idle_timeout_seconds": 30, "max_upload_mb": 64, "auth_failures_per_minute": 10})
+    meetings: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "max_seconds": 14400, "max_upload_mb": 1024, "max_jobs": 2})
     updates: dict[str, Any] = field(default_factory=lambda: {"mode": "auto", "window": "03:00-05:00", "manifest_url": "https://getviska.app/server/manifest.json"})
 
     def model_for(self, language: str | None) -> str:
@@ -79,7 +80,7 @@ class Settings:
             raise ConfigError("schema must be 1")
         defaults = cls()
         values: dict[str, Any] = {}
-        for section in ("server", "languages", "memory", "device", "proofread", "limits", "updates"):
+        for section in ("server", "languages", "memory", "device", "proofread", "limits", "meetings", "updates"):
             template = getattr(defaults, "device_config" if section == "device" else section)
             supplied = raw.get(section, {})
             if not isinstance(supplied, dict):
@@ -104,7 +105,7 @@ class Settings:
                     if not valid:
                         raise ConfigError(f"{section}.{key} has an invalid value")
             values["device_config" if section == "device" else section] = merged
-        for unknown in raw.keys() - {"schema", "server", "languages", "memory", "device", "proofread", "limits", "updates"}:
+        for unknown in raw.keys() - {"schema", "server", "languages", "memory", "device", "proofread", "limits", "meetings", "updates"}:
             log.warning("unknown_config_key key=%s", unknown)
         if not 1 <= values["server"]["port"] <= 65535 or not values["server"]["max_sessions"]:
             raise ConfigError("server port or max_sessions is invalid")
@@ -119,6 +120,8 @@ class Settings:
         window = values["updates"]["window"].split("-")
         if len(window) != 2 or any(not _valid_clock(part) for part in window):
             raise ConfigError("updates.window must be HH:MM-HH:MM")
+        if not all(values["meetings"][key] > 0 for key in ("max_seconds", "max_upload_mb", "max_jobs")):
+            raise ConfigError("invalid meetings limits")
         if values["memory"]["max_parked_models"] > 16 or values["limits"]["max_audio_seconds"] == 0 or values["proofread"]["max_prompt_chars"] == 0:
             raise ConfigError("invalid limits or memory settings")
         from .catalog import catalog

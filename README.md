@@ -40,7 +40,7 @@ This is the reference setup: Swedish KB-Whisper Medium stays on the GPU and Engl
 
 For Intuitive proofreading, a client-supplied prompt takes precedence when `allow_client_prompt = true`; next is `/etc/viska-server/prompts/sv.txt` or `en.txt`, then the bundled prompt. The `<dictation>` frame is always added: dictated text is data, never an instruction to the model. `viska-server prompt show sv`, `sudo viska-server prompt edit sv`, and `sudo viska-server prompt reset sv` manage server overrides. A provider failure falls back to raw transcription.
 
-**Progressive transcription is off by default.** Enable `[server] progressive = true` only if clients benefit from partial updates while speaking. When a client opts in, the server segments audio at pauses and emits ordered partials; this uses additional GPU time and may change text at segment boundaries. The final text is proofread once. Switching language at `end` retranscribes the complete audio.
+**Progressive transcription is on by default** (since 0.3.1). A client that asks for it gets its audio segmented at pauses and transcribed while the person is still speaking, so little is left after they stop; the final text is proofread once. Measured with Viska Desktop on Swedish FLEURS dictations of about two minutes, it also lowered word errors (8.4 % against 10.8 % in one pass). It uses some extra GPU time per dictation. Set `[server] progressive = false` to refuse it. Switching language at `end` retranscribes the complete audio.
 
 ## WebSocket Opus audio
 
@@ -62,6 +62,21 @@ curl https://your-private-host.example/v1/audio/transcriptions \
 ```
 
 `file` is required. Any `model` string is accepted: catalog IDs select that installed model, while unknown IDs (including `whisper-1`) use the effective language model. `language` defaults to Swedish; `prompt` is passed to the recogniser as its initial prompt (the last 600 characters are used), and `temperature` is accepted but ignored. `response_format=json` (default) returns `{"text":"..."}`, `text` returns plain text, and `verbose_json` includes `task`, `language`, `duration` in seconds and `text`. Viska's `proofread=intuitive` extension remains available: with it, `prompt` is instead the client's proofreading prompt, as in the Viska host protocol, and JSON may also include `raw`. There is no streaming or translation, only transcription. The configured audio length limit (600 seconds by default) and upload-size limit apply.
+
+## Meeting transcription and speaker diarization
+
+Send the recording as the raw request body of `POST /v1/meetings` (any format ffmpeg reads; bearer token required), with the options in the query string:
+
+```sh
+curl -H "Authorization: Bearer $VISKA_SERVER_TOKEN" --data-binary @meeting.m4a \
+  "https://your-private-host.example/v1/meetings?language=sv&num_speakers=3"
+```
+
+The response is HTTP 202 with `{"id":"...","status":"queued"}`. Poll `GET /v1/meetings/{id}` for `status`, `progress` and the result, or `DELETE /v1/meetings/{id}` to cancel and remove it. Results include language, duration, speaker count, timestamped speaker segments and a plain transcript with English `Speaker` labels. `diarize=false` skips speaker recognition. `num_speakers` is optional (1–10). Jobs and results are memory-only, expire one hour after completion, and uploads are removed after processing. A process restart loses all jobs. Configure `[meetings] enabled = true`, `max_seconds = 14400`, `max_upload_mb = 1024`, `max_jobs = 2` (defaults). Meeting audio is transcribed in pause-aligned two-minute chunks at low priority, so live dictation goes first, and diarized on the CPU. The first request downloads about 47 MB of verified model data (about 42 MB of installed ONNX files) to `/var/lib/viska-server/models/diarize` and may take longer. Ensure this directory is writable by the service account and allow GitHub release downloads.
+
+The `sherpa-onnx` runtime is Apache-2.0. Model licenses: `sherpa-onnx-pyannote-segmentation-3-0` — MIT; `nemo_en_titanet_small.onnx` (NVIDIA NeMo TitaNet Small) — covered by the NeMo Toolkit licence (Apache-2.0) according to its NGC model card. The pinned segmentation archive is 6,958,444 bytes, SHA-256 `24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488`; the embedding file is 40,257,283 bytes, SHA-256 `ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e`. Their release tags are `speaker-segmentation-models` and `speaker-recongition-models` (the upstream spelling).
+
+The automatic clustering threshold is 0.15: on a 301-second synthetic four-voice macOS TTS recording it found 4 speakers and correctly attributed 90.0% of reference speaking time, versus 2 speakers and 52.6% at 0.25, 0.35, 0.5 and 0.65. These synthetic voices are not representative of real meeting microphones; tune against real meeting data before relying on speaker identity.
 
 ## CLI reference
 

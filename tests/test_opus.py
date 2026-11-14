@@ -38,9 +38,9 @@ def test_health_opus_availability(settings, installed_models, monkeypatch):
     original = shutil.which
     with TestClient(create_app(settings, Scheduler(settings, factory=FakeEngine), FakeProvider(), control_socket=False)) as client:
         monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
-        assert client.get("/health").json()["features"] == ["client_prompt", "opus"]
+        assert client.get("/health").json()["features"] == ["client_prompt", "progressive", "opus", "meetings", "diarize"]
         monkeypatch.setattr(module.shutil, "which", lambda name: None)
-        assert client.get("/health").json()["features"] == ["client_prompt"]
+        assert client.get("/health").json()["features"] == ["client_prompt", "progressive", "meetings", "diarize"]
     monkeypatch.setattr(module.shutil, "which", original)
 
 

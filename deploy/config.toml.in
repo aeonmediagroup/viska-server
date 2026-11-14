@@ -11,8 +11,8 @@ port = 8765
 public_url = "@PUBLIC_URL@"
 # Maximum concurrent dictation sessions.
 max_sessions = 4
-# Progressive transcription is opt-in.
-progressive = false
+# Transcribe while the client is still speaking (when the client asks for it).
+progressive = true
 
 [languages]
 # Catalog model ID for Swedish; empty skips the language.
@@ -76,6 +76,13 @@ idle_timeout_seconds = 30
 max_upload_mb = 64
 # Maximum auth failures per client IP per minute.
 auth_failures_per_minute = 10
+
+[meetings]
+# Meeting transcription jobs and CPU speaker diarization.
+enabled = true
+max_seconds = 14400
+max_upload_mb = 1024
+max_jobs = 2
 
 [updates]
 # auto, notify, or off.

@@ -5,10 +5,14 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -24,8 +28,10 @@ from starlette.websockets import WebSocketDisconnect
 from . import __version__
 from .asr import SAMPLE_RATE, pcm16_to_float32, resolve_device
 from .catalog import catalog, installed
-from .config import Settings, root_path
+from .config import STATE, Settings, root_path
 from .control import Control
+from .diarize import assign_speakers, merge_consecutive, to_text
+from .diarize import diarize as run_diarize
 from .opusstream import OpusStreamDecoder
 from .progressive import Segmenter
 from .proofread import ProofreadTimeout, build
@@ -114,6 +120,25 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     segment_tasks: set[asyncio.Task[Any]] = set()
     reload_lock = asyncio.Lock()
     tasks: list[asyncio.Task[Any]] = []
+    meetings: dict[str, dict[str, Any]] = {}
+    meeting_tasks: dict[str, asyncio.Task[Any]] = {}
+    meeting_dir = root_path(STATE) / "meetings"
+
+    def meetings_available() -> bool:
+        if not current.meetings["enabled"]:
+            return False
+        try:
+            import sherpa_onnx  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def expire_meetings() -> None:
+        now = time.monotonic()
+        for key, job in list(meetings.items()):
+            if job["status"] in ("done", "error", "cancelled") and now - job["updated"] > 3600:
+                meetings.pop(key, None)
+
 
     async def refresh() -> None:
         nonlocal available
@@ -129,6 +154,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         while True:
             await asyncio.sleep(15)
             await schedule.reap()
+            expire_meetings()
 
     async def availability_loop() -> None:
         while True:
@@ -163,6 +189,10 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for job in meetings.values():
+            job["cancel"].set()
+        if meeting_tasks:
+            await asyncio.gather(*meeting_tasks.values(), return_exceptions=True)
         if segment_tasks:
             await asyncio.gather(*segment_tasks, return_exceptions=True)
         if control_socket:
@@ -306,7 +336,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             install_profile = ""
         if device == "cuda" and (current.device == "rocm" or "ACCEL=rocm" in install_profile.splitlines()):
             device = "rocm"
-        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else [])}
+        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else []) + (["meetings", "diarize"] if meetings_available() else [])}
         if not available:
             result["proofread_reason"] = proof_status()["reason"]
         return result
@@ -558,6 +588,190 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                 control.sessions -= 1
                 active -= 1
 
+
+    def meeting_auth(request: Request) -> Response | None:
+        ip = peer_ip(request.client.host if request.client else None, request.headers.get("x-forwarded-for"))
+        ok, throttled = authorized(bearer(request.headers.get("authorization")), ip, current.limits["auth_failures_per_minute"])
+        if not ok:
+            return JSONResponse({"error": "unauthorized"}, status_code=429 if throttled else 401,
+                                headers={"WWW-Authenticate": "Bearer"})
+        return None
+
+    def decode_meeting(path: str, max_seconds: int) -> np.ndarray:
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-t", str(max_seconds + 1),
+                   "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
+        # Decode into a bounded disk file instead of capturing up to 900 MiB of PCM in a pipe.
+        with tempfile.TemporaryFile(dir=meeting_dir) as output:
+            subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL,
+                                    timeout=max(120, max_seconds // 2), check=True)
+            output.seek(0)
+            audio = np.frombuffer(output.read(), dtype="<f4").copy()
+        if len(audio) > max_seconds * SAMPLE_RATE:
+            raise AudioTooLong("meeting exceeds duration limit")
+        return audio
+
+    async def process_meeting(key: str, path: str, lang: str | None, count: int | None,
+                              with_diarization: bool, model: str, config: Settings) -> None:
+        job = meetings[key]
+        loop = asyncio.get_running_loop()
+        try:
+            job["status"] = "transcribing"
+            audio = await loop.run_in_executor(io, decode_meeting, path, config.meetings["max_seconds"])
+            if job["cancel"].is_set():
+                return
+            duration = len(audio) / SAMPLE_RATE
+            segments: list[tuple[float, float, str]] = []
+            # Two-minute chunks cut at the quietest point of their last 15 seconds keep
+            # each GPU turn short, so live dictation never waits long behind a meeting.
+            offset = 0
+            while offset < len(audio):
+                end = min(offset + 120 * SAMPLE_RATE, len(audio))
+                if end < len(audio):
+                    beginning = end - 15 * SAMPLE_RATE
+                    frames = audio[beginning:end]
+                    windows = len(frames) // 3200
+                    if windows:
+                        powers = np.mean(frames[:windows * 3200].reshape(windows, 3200) ** 2, axis=1)
+                        end = beginning + (int(np.argmin(powers)) + 1) * 3200
+                if job["cancel"].is_set():
+                    return
+                chunk = await schedule.transcribe_segments(model, audio[offset:end], lang, key)
+                shift = offset / SAMPLE_RATE
+                segments.extend((max(0, a + shift), min(duration, b + shift), text) for a, b, text in chunk)
+                offset = end
+                job["progress"] = 0.7 * offset / max(1, len(audio))
+            if job["cancel"].is_set():
+                return
+            turns = []
+            if with_diarization and segments:
+                job["status"] = "diarizing"
+                turns = await loop.run_in_executor(io, lambda: run_diarize(
+                    audio, count, threads=min(4, os.cpu_count() or 1),
+                    models_dir=root_path(STATE) / "models" / "diarize",
+                    progress=lambda fraction: loop.call_soon_threadsafe(job.__setitem__, "progress", 0.7 + 0.3 * fraction),
+                    cancelled=job["cancel"].is_set))
+            if job["cancel"].is_set():
+                return
+            assigned = merge_consecutive(assign_speakers(segments, turns)) if with_diarization else [
+                (a, b, 1, text) for a, b, text in segments]
+            job["result"] = {"language": lang or "auto", "duration": duration,
+                             "speakers": len({segment[2] for segment in assigned}),
+                             "segments": [{"start": a, "end": b, "speaker": n, "text": text}
+                                          for a, b, n, text in assigned],
+                             "text": to_text(assigned, "Speaker")}
+            job["status"] = "done"
+            job["progress"] = 1.0
+        except AudioTooLong:
+            job["error"], job["status"] = "too_long", "error"
+        except subprocess.CalledProcessError:
+            log.exception("meeting_bad_audio id=%s", key)
+            job["error"], job["status"] = "bad_audio", "error"
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            log.exception("meeting_failed id=%s", key)
+            job["error"], job["status"] = "bad_audio", "error"
+        except Exception:  # isolated background job
+            log.exception("meeting_failed id=%s", key)
+            job["error"], job["status"] = "internal", "error"
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            if job["cancel"].is_set():
+                job["status"] = "cancelled"
+                job.pop("result", None)
+            job["updated"] = time.monotonic()
+            meeting_tasks.pop(key, None)
+
+    def job_slots_busy() -> bool:
+        return sum(job["status"] not in ("done", "error", "cancelled") for job in meetings.values()) >= current.meetings["max_jobs"]
+
+    @app.post("/v1/meetings")
+    async def create_meeting(request: Request) -> Response:
+        rejected = meeting_auth(request)
+        if rejected is not None:
+            return rejected
+        if not meetings_available() or control.draining:
+            return JSONResponse({"error": "not_ready"}, status_code=503)
+        expire_meetings()
+        if job_slots_busy():
+            return JSONResponse({"error": "busy"}, status_code=429)
+        config = current
+        limit = config.meetings["max_upload_mb"] * 1048576
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                if int(length) > limit:
+                    return JSONResponse({"error": "too_long"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+        # The audio file is the raw request body (any format ffmpeg reads); options
+        # travel in the query string. It streams straight to disk under server state.
+        params = request.query_params
+        raw_lang, raw_count = params.get("language", "auto"), params.get("num_speakers")
+        raw_diarize = params.get("diarize", "true")
+        if raw_diarize.lower() not in ("true", "false") or (
+                raw_count is not None and (not raw_count.isdecimal() or not 1 <= int(raw_count) <= 10)):
+            return JSONResponse({"error": "bad_request"}, status_code=400)
+        try:
+            lang = language(raw_lang)
+        except ValueError:
+            return JSONResponse({"error": "bad_request"}, status_code=400)
+        count = int(raw_count) if raw_count is not None else None
+        try:
+            model = selected(lang, config=config)
+        except NotReady:
+            return JSONResponse({"error": "model_not_installed"}, status_code=409)
+        meeting_dir.mkdir(parents=True, exist_ok=True)
+        path = None
+        accepted = False
+        try:
+            total = 0
+            with tempfile.NamedTemporaryFile(dir=meeting_dir, prefix="upload-", delete=False) as output:
+                path = output.name
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > limit:
+                        return JSONResponse({"error": "too_long"}, status_code=413)
+                    output.write(chunk)
+            if total == 0:
+                return JSONResponse({"error": "bad_request"}, status_code=400)
+            if job_slots_busy():
+                return JSONResponse({"error": "busy"}, status_code=429)
+            accepted = True
+        finally:
+            if path is not None and not accepted:
+                os.unlink(path)
+        key = uuid.uuid4().hex
+        meetings[key] = {"status": "queued", "progress": 0.0, "updated": time.monotonic(), "cancel": threading.Event()}
+        meeting_tasks[key] = asyncio.create_task(process_meeting(key, path, lang, count, raw_diarize.lower() == "true", model, config))
+        return JSONResponse({"id": key, "status": "queued"}, status_code=202)
+
+    @app.get("/v1/meetings/{meeting_id}")
+    async def get_meeting(meeting_id: str, request: Request) -> Response:
+        rejected = meeting_auth(request)
+        if rejected is not None:
+            return rejected
+        expire_meetings()
+        if meeting_id not in meetings:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({key: value for key, value in meetings[meeting_id].items() if key in ("status", "progress", "error", "result")})
+
+    @app.delete("/v1/meetings/{meeting_id}")
+    async def delete_meeting(meeting_id: str, request: Request) -> Response:
+        rejected = meeting_auth(request)
+        if rejected is not None:
+            return rejected
+        job = meetings.get(meeting_id)
+        if job is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        job["cancel"].set()
+        task = meeting_tasks.get(meeting_id)
+        if task is not None:
+            await asyncio.shield(task)
+        meetings.pop(meeting_id, None)
+        return Response(status_code=204)
+
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request) -> Response:
         nonlocal uploads
@@ -608,7 +822,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             parser.spool_max_size = limit + 1
             try:
                 form = await parser.parse()
-            except (MultiPartException, KeyError, ValueError):
+            except (MultiPartException, KeyError, TypeError, ValueError):
                 return reject("bad_request", 400)
             try:
                 part = form.get("file")

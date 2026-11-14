@@ -5,6 +5,8 @@ desktop="$repo/../desktop"
 vendor="$repo/viska_server/vendor"
 mkdir -p "$vendor/prompts"
 for lang in sv en; do cp "$desktop/src/viska/core/proofread/prompts/$lang.json" "$vendor/prompts/$lang.json"; done
+printf '# Synced from desktop/src/viska/core/diarize.py — do not edit here.\n' > "$repo/viska_server/diarize.py"
+cat "$desktop/src/viska/core/diarize.py" >> "$repo/viska_server/diarize.py"
 cp "$desktop/src/viska/data/hallucinations.json" "$vendor/hallucinations.json"
 cp "$desktop/docs/HOST_PROTOCOL.md" "$vendor/HOST_PROTOCOL.md"
 cp "$desktop/docs/HOST_PROTOCOL.md" "$repo/docs/HOST_PROTOCOL.md"
