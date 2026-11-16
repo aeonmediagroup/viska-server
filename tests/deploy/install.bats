@@ -112,7 +112,8 @@ SH
 }
 
 @test 'domain writes Caddy snippet and main import' {
-  printf '#!/bin/sh\nexit 0\n' > "$STUB/gpg"
+  # Read stdin like gpg does; exiting early would SIGPIPE the curl in `curl | gpg`.
+  printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' > "$STUB/gpg"
   cat > "$STUB/curl" <<'SH'
 #!/bin/bash
 output=
