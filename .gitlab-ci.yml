@@ -1,0 +1,81 @@
+# CI for Viska Server. Runs on the project runner tagged `viska` (docker executor,
+# 3 GB memory, one job at a time). Release signing stays offline in scripts/release.py.
+#
+# Do not add scheduled pipelines between 02:00 and 05:00; the runner host is
+# short of memory while its nightly jobs run.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+default:
+  image: python:3.12-slim
+  tags: [viska]
+  interruptible: true
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  GIT_CLEAN_FLAGS: "-ffdx"
+
+.pip-cache:
+  cache:
+    key:
+      files: [pyproject.toml]
+    paths: [.cache/pip]
+
+stages: [check, test, build]
+
+lint:
+  stage: check
+  extends: .pip-cache
+  script:
+    - python -m pip install ".[dev]"
+    - ruff check .
+    - mypy viska_server
+
+pytest:
+  stage: test
+  extends: .pip-cache
+  script:
+    # ffmpeg enables the Opus and meeting paths that the tests expect.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
+    - python -m pip install ".[dev]"
+    - python -m pytest -q -p no:cacheprovider
+
+bats:
+  stage: test
+  variables:
+    VISKA_TEST_PYTHON: /usr/local/bin/python3
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends bats >/dev/null
+    - bats tests/deploy
+
+wheel:
+  stage: build
+  needs: [lint, pytest, bats]
+  extends: .pip-cache
+  script:
+    - python -m pip install build
+    - python -m build --wheel --outdir dist
+    # Installs the wheel the way install.sh and the updater do and runs the wrapper.
+    - sh scripts/ci-release-layout.sh dist/viska_server-*.whl
+  artifacts:
+    paths: [dist/*.whl]
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+
+wheel-tag:
+  extends: wheel
+  artifacts:
+    paths: [dist/*.whl]
+    expire_in: 90 days
+  rules:
+    - if: $CI_COMMIT_TAG
