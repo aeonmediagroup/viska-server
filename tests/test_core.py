@@ -147,7 +147,7 @@ async def test_scheduler_park_restore(settings, installed_models):
 @pytest.mark.asyncio
 async def test_control(monkeypatch, settings):
     from tempfile import mkdtemp
-    path = Path(mkdtemp(prefix="vs-", dir="/Volumes/External/Development/viska"))
+    path = Path(mkdtemp(prefix="vs-", dir="/tmp"))  # short AF_UNIX path on macOS and Linux
     monkeypatch.setenv("VISKA_SERVER_ROOT", str(path))
     schedule = Scheduler(settings, factory=FakeEngine)
     socket = Control(schedule)
@@ -187,7 +187,11 @@ def test_status_text_and_json_with_fake_scheduler(settings, installed_models, mo
         assert "1 active / 3 total" in text and "(home)" in text and "sudo viska-server keys set ollama" in text
         assert main(["status", "--json"]) == 0
         data = json.loads(capsys.readouterr().out)
-        assert data == control.status()
+        expected = control.status()
+        for volatile in ("rss_mb", "uptime"):  # peak RSS and uptime may move between the two calls
+            data.pop(volatile)
+            expected.pop(volatile)
+        assert data == expected
         assert data["languages"]["auto"]["model"] == settings.model_for(None)
         assert data["languages"]["other"] == data["languages"]["auto"]
         assert data["recent_errors"][0]["code"] == "bad_request"

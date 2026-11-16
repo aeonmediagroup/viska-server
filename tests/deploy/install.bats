@@ -1,6 +1,9 @@
 #!/usr/bin/env bats
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
 setup() {
-  export REPO=/Volumes/External/Projects/viska/server
+  export REPO=$(cd "$BATS_TEST_DIRNAME/../.." && pwd)
+  export REAL_PYTHON=${VISKA_TEST_PYTHON:-$REPO/.venv/bin/python}
   export VISKA_SERVER_ROOT="$BATS_TEST_TMPDIR/root"
   export STUB="$BATS_TEST_TMPDIR/stub"
   mkdir -p "$STUB" "$VISKA_SERVER_ROOT/proc" "$VISKA_SERVER_ROOT/etc" "$VISKA_SERVER_ROOT/opt"
@@ -32,6 +35,7 @@ if [[ ${1:-} == -m && ${2:-} == venv && ${3:-} != --help ]]; then
   mkdir -p "$3/bin"
   cat > "$3/bin/python" <<'PY'
 #!/bin/sh
+if [ "${1:-}" = -m ] && [ "${2:-}" = viska_server ]; then shift 2; exec "$(dirname "$0")/viska-server" "$@"; fi
 exit 0
 PY
   cat > "$3/bin/viska-server" <<'PY'
@@ -45,7 +49,7 @@ exit 0
 PY
   chmod +x "$3/bin/"*
 else
- exec /Volumes/External/Projects/viska/server/.venv/bin/python "$@"
+ exec "$REAL_PYTHON" "$@"
 fi
 SH
   chmod +x "$STUB/"*
@@ -66,8 +70,8 @@ SH
   grep -q '^EXPOSE=tailscale' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
   grep -q '^MemoryHigh=11200000K' "$VISKA_SERVER_ROOT/etc/systemd/system/viska-server.service.d/10-memory.conf"
   [ -f "$VISKA_SERVER_ROOT/etc/systemd/system/viska-server-update.timer" ]
-  [ "$(stat -f %Lp "$VISKA_SERVER_ROOT/etc/viska-server/secrets.env")" = 640 ]
-  [ "$(stat -f %Lp "$VISKA_SERVER_ROOT/etc/viska-server/config.toml")" = 640 ]
+  [ "$(mode "$VISKA_SERVER_ROOT/etc/viska-server/secrets.env")" = 640 ]
+  [ "$(mode "$VISKA_SERVER_ROOT/etc/viska-server/config.toml")" = 640 ]
 }
 
 @test 'failed selftest reports installed but unable to transcribe and exits nonzero' {
@@ -110,7 +114,7 @@ SH
 @test 'domain writes Caddy snippet and main import' {
   printf '#!/bin/sh\nexit 0\n' > "$STUB/gpg"
   cat > "$STUB/curl" <<'SH'
-#!/bin/sh
+#!/bin/bash
 output=
 while (($#)); do
   if [[ $1 == -o ]]; then output=$2; shift 2; else shift; fi

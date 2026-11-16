@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 setup() {
-  export REPO=/Volumes/External/Projects/viska/server
+  export REPO=$(cd "$BATS_TEST_DIRNAME/../.." && pwd)
   export VISKA_SERVER_ROOT="$BATS_TEST_TMPDIR/root"
   export STUB="$BATS_TEST_TMPDIR/stub"
   mkdir -p "$STUB" "$VISKA_SERVER_ROOT/opt/viska-server/bin" "$VISKA_SERVER_ROOT/etc/systemd/system" "$VISKA_SERVER_ROOT/etc/viska-server" "$VISKA_SERVER_ROOT/var/lib/viska-server"
