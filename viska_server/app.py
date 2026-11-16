@@ -646,10 +646,14 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             turns = []
             if with_diarization and segments:
                 job["status"] = "diarizing"
+
+                def report(fraction: float) -> None:
+                    loop.call_soon_threadsafe(job.__setitem__, "progress", 0.7 + 0.3 * fraction)
+
                 turns = await loop.run_in_executor(io, lambda: run_diarize(
                     audio, count, threads=min(4, os.cpu_count() or 1),
                     models_dir=root_path(STATE) / "models" / "diarize",
-                    progress=lambda fraction: loop.call_soon_threadsafe(job.__setitem__, "progress", 0.7 + 0.3 * fraction),
+                    progress=report,
                     cancelled=job["cancel"].is_set))
             if job["cancel"].is_set():
                 return

@@ -70,6 +70,8 @@ def test_good_signature_install_switch_prune(rig):
     assert public == {'last_check': state['last_check'], 'result': state['result']}
     assert ('control', 'drain') in events
     assert ('systemctl', ('restart', 'viska-server')) in events
+    # The release venv was moved after pip install, so its console script cannot run.
+    assert ('run', [str(current.parent / 'releases/0.3.0/bin/python'), '-m', 'viska_server', 'migrate']) in events
     assert (config.parent / 'config.toml.bak-0.2.0').exists()
 
 
