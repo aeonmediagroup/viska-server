@@ -52,7 +52,8 @@ bats:
   variables:
     VISKA_TEST_PYTHON: /usr/local/bin/python3
   script:
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends bats >/dev/null
+    # install.sh needs the openssl command, which the slim image lacks.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends bats openssl >/dev/null
     - bats tests/deploy
 
 wheel:
