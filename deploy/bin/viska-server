@@ -7,4 +7,6 @@ for cuda_lib in "$venv"/lib/python*/site-packages/nvidia/*/lib; do
     if [ -d "$cuda_lib" ]; then cuda_libs="${cuda_libs:+$cuda_libs:}$cuda_lib"; fi
 done
 if [ -n "$cuda_libs" ]; then export LD_LIBRARY_PATH="$cuda_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
-exec "$venv/bin/viska-server" "$@"
+# The release venv is built in a staging directory and then moved, so the console
+# script's shebang names a path that no longer exists. Run the module instead.
+exec "$venv/bin/python" -m viska_server "$@"

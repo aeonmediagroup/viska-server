@@ -269,7 +269,7 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
             switched = False
             try:
                 shutil.copy2(config_path, backup)
-                run([str(destination / 'bin/viska-server'), 'migrate'])
+                run([str(destination / 'bin/python'), '-m', 'viska_server', 'migrate'])
                 switch(current, destination)
                 switched = True
                 systemctl('restart', 'viska-server')
