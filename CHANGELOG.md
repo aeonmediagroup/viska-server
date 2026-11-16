@@ -4,6 +4,14 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-16
+
+The server starts again after an install or update.
+
+### Changed
+- **Transcribing while the speaker talks is switched on for existing servers too.** Installers before 0.3.1 wrote `progressive = false` into `config.toml`; the update (and a re-run of the installer) changes it to `true` once and keeps the comments. Turning it off again afterwards sticks.
+- **An update can repair a server that does not start.** When the service is not running there is nothing to drain, so the updater installs the new release and restarts the service instead of giving up.
+
 ### Fixed
 - `viska-server` and the updater's `migrate` step start the release with `python -m viska_server`. The release venv is built in `<version>.tmp` and then moved, so the console script's interpreter line named a directory that no longer existed and the command failed with `exec: …/current/bin/viska-server: not found`. Hosts installed with an earlier installer keep the old `/opt/viska-server/bin/viska-server` and an updater that still calls the console script: run the new installer once (or change the last line of that file to `exec "$venv/bin/python" -m viska_server "$@"`) before relying on automatic updates.
 

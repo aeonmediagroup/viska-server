@@ -146,9 +146,42 @@ def read_secrets() -> dict[str, str]:
     return {k: v.strip().strip('"').strip("'") for line in lines if "=" in line and not line.lstrip().startswith("#") for k, v in [line.split("=", 1)]}
 
 
-def migrate() -> None:
-    """Schema one is the only defined migration target."""
-    Settings.load()
+def migrate(path: Path | None = None) -> list[str]:
+    """Bring an existing config up to the current release; returns what changed.
+
+    Schema one is still the only schema. One-time changes are recorded under the
+    state directory, so an administrator who changes a value back keeps it.
+    """
+    config = path or root_path(CONFIG)
+    Settings.load(config)
+    done_dir = root_path(STATE) / "migrations"
+    changed: list[str] = []
+    marker = done_dir / "progressive-default-on"
+    if not marker.exists():
+        import tomlkit
+
+        doc = tomlkit.parse(config.read_text(encoding="utf-8"))
+        server = doc.get("server")
+        # Templates before 0.3.1 wrote `progressive = false` explicitly. Since 0.3.1
+        # transcribing while the speaker talks is the default, so switch it on once.
+        if server is not None and server.get("progressive") is False:
+            server["progressive"] = True
+            temporary = config.with_name(config.name + ".migrate")
+            temporary.write_text(tomlkit.dumps(doc), encoding="utf-8")
+            Settings.load(temporary)
+            info = config.stat()
+            # The service user reads the file through its group: keep owner, group and mode.
+            if hasattr(os, "chown"):
+                try:
+                    os.chown(temporary, info.st_uid, info.st_gid)
+                except PermissionError:
+                    pass
+            os.chmod(temporary, info.st_mode & 0o7777)
+            os.replace(temporary, config)
+            changed.append("server.progressive=true")
+        done_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text("0.3.2\n", encoding="utf-8")
+    return changed
 
 
 def _valid_clock(value: str) -> bool:

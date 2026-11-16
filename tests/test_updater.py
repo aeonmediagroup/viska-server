@@ -165,3 +165,19 @@ def test_manual_marker_bypasses_timer_restrictions(rig, monkeypatch):
     assert current.resolve().name == "0.3.0"
     assert not marker.exists()
     assert ("control", "drain") in events
+
+
+def test_update_proceeds_when_the_service_is_not_running(rig, monkeypatch):
+    _root, _data, events, client, current, _config = rig
+
+    def control(cmd, **kw):
+        events.append(('control', cmd))
+        if cmd == 'drain':
+            raise ConnectionRefusedError()
+        return {'models': {'sample': {'state': 'gpu'}}}
+
+    monkeypatch.setattr(updater, 'control', control)
+    # A service that failed to start has no control socket: the update may be the repair.
+    assert updater.update(client=client) == 0
+    assert current.resolve().name == '0.3.0'
+    assert ('control', 'resume') not in events

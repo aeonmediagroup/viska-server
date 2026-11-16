@@ -317,6 +317,8 @@ PY
     fi
     MODEL_SV=${preserved[0]} MODEL_EN=${preserved[1]} MODEL_AUTO=${preserved[2]}
 fi
+# One-time changes to a kept config, such as progressive transcription on since 0.3.1.
+"$RELEASE/bin/python" -m viska_server migrate || fail 'Could not update config.toml'
 printf 'ACCEL=%s\nEXPOSE=%s\nPUBLIC_URL=%s\n' "$ACCEL" "$EXPOSE" "$PUBLIC_URL" > "$ETC/install.env"
 chmod 0644 "$ETC/install.env"
 for unit in viska-server.service viska-server-update.service viska-server-update.timer; do

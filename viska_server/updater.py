@@ -257,6 +257,11 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
             try:
                 result = control('drain', timeout=600)
                 drained = True
+            except (FileNotFoundError, ConnectionRefusedError):
+                # The service is not running, for example because it failed to start:
+                # there is nothing to drain, and the update may be what repairs it.
+                LOG.warning('Service not running; updating without draining')
+                result = {'ok': True}
             except BaseException:
                 control('resume')
                 raise

@@ -263,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
             doctor()
         elif command == "migrate":
             root_required()
-            migrate()
+            for change in migrate():
+                print(f"migrated {change}")
         elif command == "status":
             if action or arguments:
                 parser.error("invalid status command")
