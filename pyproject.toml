@@ -29,3 +29,8 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+[[tool.mypy.overrides]]
+# sherpa-onnx ships no type information.
+module = ["sherpa_onnx", "sherpa_onnx.*"]
+ignore_missing_imports = true
