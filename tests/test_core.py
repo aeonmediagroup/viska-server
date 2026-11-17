@@ -780,6 +780,40 @@ def test_progressive_partial_sequence_and_io_executor(settings, installed_models
     assert names and all("viska-io" in name for name in names)
 
 
+def test_progressive_proofreads_once_with_the_whole_transcript(settings, installed_models, monkeypatch):
+    # Segments are transcribed while the user speaks, but proofreading must see the
+    # whole dictation at once: the intuitive prompt relies on the larger context.
+    from dataclasses import replace
+    config = replace(settings, server=settings.server | {"progressive": True}, memory=settings.memory | {"gpu_budget_mb": 0})
+
+    def fake_push(self, audio):
+        self.unprocessed = np.concatenate((self.unprocessed, audio))
+        segments = []
+        while len(self.unprocessed) >= 16_000:
+            segment, self.unprocessed = self.unprocessed[:16_000], self.unprocessed[16_000:]
+            segments.append((segment, False))
+        return segments
+
+    monkeypatch.setattr("viska_server.app.Segmenter.push", fake_push)
+    provider = FakeProvider()
+    with (
+        TestClient(create_app(config, Scheduler(config, factory=FakeEngine), provider, control_socket=False)) as client,
+        client.websocket_connect("/v1/dictate", headers={"Authorization": f"Bearer {TOKEN}"}) as ws,
+    ):
+            ws.send_json({"type": "start", "lang": "sv", "proofread": "intuitive", "progressive": True})
+            assert ws.receive_json()["progressive"] is True
+            ws.send_bytes(np.zeros(4 * 16000, dtype="<i2").tobytes())
+            ws.send_json({"type": "end"})
+            messages = [ws.receive_json()]
+            while messages[-1]["type"] != "result":
+                messages.append(ws.receive_json())
+    whole = "words 16000 " * 3 + "words 16000"
+    assert sum(message["type"] == "partial" for message in messages) == 4
+    assert [text for text, _, _ in provider.calls] == [whole]
+    assert messages[-1]["raw"] == whole
+    assert messages[-1]["proofread_applied"] is True
+
+
 def test_progressive_denied_when_server_disabled(settings, installed_models):
     from dataclasses import replace
     config = replace(settings, server=settings.server | {"progressive": False})

@@ -142,6 +142,9 @@ fields or message types they do not recognize.
   600 ms after 15 seconds, and force a cut by 30 seconds. Cuts do not overlap. The tail is
   transcribed at `end`; a language change at `end` causes the full audio to be transcribed
   with the new language instead. Cancel discards pending results.
+  Partials are raw transcription and are never proofread. Proofreading runs once, after the
+  tail, on the whole transcript, because the intuitive prompt depends on the full context
+  of what the speaker meant; clients that proofread locally do the same.
 
 ## Extensions in 0.8.1: Opus audio
 

@@ -258,6 +258,7 @@ Progressive transcription is granted only when `[server] progressive = true` and
 - `initial_prompt` is the last ≤ 200 characters of the previous segments' text. It resets after a silence of ≥ 3 s.
 - `condition_on_previous_text=False` stays.
 - A `partial` message is sent after each segment.
+- Partials are raw text. Proofreading runs once, after the tail, on the whole transcript; never per segment, because the intuitive prompt needs the full context.
 
 **At `end`:**
 - The tail is transcribed and the segment texts are joined with single spaces.
