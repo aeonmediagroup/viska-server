@@ -50,6 +50,15 @@ When ffmpeg is installed, `/health` lists `opus` and Viska Voice sends its audio
 
 Pair Viska Voice by scanning the QR code from `sudo viska-server pair`. Paste its pairing link into Viska Desktop's remote host field. Treat the link like a password; rotate the token to invalidate old pairings (`sudo viska-server token rotate`). The service listens on `127.0.0.1:8765` by default. For private access, use **Tailscale serve** and do not expose port 8765. For public access, terminate HTTPS using **Caddy** and configure the trusted hostname; limit upload bodies and redact the `token` query parameter from proxy logs. `/health` is the only unauthenticated endpoint. Never publish the administrative Unix socket.
 
+## Local network without Tailscale
+
+Optional, and off by default: nothing changes on an existing server until you turn it on. `sudo viska-server lan enable` creates a self-signed certificate (kept in `/var/lib/viska-server/tls/`), switches on a second listener on port 8766 (`[server.lan]` in `config.toml`) and restarts the service. `sudo viska-server pair` then also prints a "Local network" link and QR code whose `pin=` makes the client accept exactly this server's certificate. At install time, `--expose lan`, `--expose tailscale,lan` or `--expose caddy,lan` does the same and opens the port in ufw (when ufw is active) for 10/8, 172.16/12 and 192.168/16 only.
+
+- Viska Voice for Android and Viska Desktop need a version that supports `pin` (0.9.0). Older apps fail the TLS handshake and send nothing.
+- The link carries the server's private IPv4 address (the default route's, or `server.lan.address`); a changed DHCP address only needs the link or address updated, not a new pairing.
+- Port 8766 must be closed to the internet (firewall or router). The listener refuses peers outside private ranges, but the token is the only protection on the local network. `viska-server doctor` warns when an adapter has a public address.
+- `sudo viska-server lan status` shows address, port, pin and whether the listener answers. `sudo viska-server tls renew --yes` creates a new certificate; every local-network pairing must then be redone. `sudo viska-server lan disable` switches it off again.
+
 ## Use with other OpenAI-compatible clients
 
 Send a multipart transcription request with a bearer token:
@@ -80,7 +89,7 @@ The automatic clustering threshold is 0.15: on a 301-second synthetic four-voice
 
 ## CLI reference
 
-`viska-server serve`, `status [--json]`, `selftest`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
+`viska-server serve`, `status [--json]`, `selftest`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
 
 Updates can be `auto`, `notify`, or `off` under `[updates]`; auto installs run inside a configured local time window. Release manifests are Ed25519-signed; the updater checks the wheel's size and SHA-256, drains active sessions, tests health, and rolls back the release and configuration on a failed health gate. `sudo viska-server update --check` checks availability; `sudo viska-server update` triggers an update. Keep `/etc/viska-server/secrets.env` private.
 

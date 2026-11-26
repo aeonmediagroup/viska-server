@@ -161,6 +161,26 @@ def healthy(client: httpx.Client, config: dict, timeout: float = 300) -> bool:
         time.sleep(min(3, max(0, deadline - time.monotonic())))
 
 
+def lan_check(config: dict, attempts: int = 10, delay: float = 2.0) -> None:
+    """Log whether the optional local-network listener answers; never decides a rollback."""
+    lan = config.get('server', {}).get('lan', {})
+    if not isinstance(lan, dict) or lan.get('enabled') is not True:
+        return
+    port = lan.get('port', 8766)
+    try:
+        from .lan import probe
+        for attempt in range(attempts):
+            result = probe(int(port))
+            if result.tls and result.health == 200:
+                LOG.info('lan_listener_ok port=%s', port)
+                return
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+        LOG.warning('lan_listener_unhealthy port=%s detail=%s', port, result.detail or 'no_health')
+    except Exception:  # noqa: BLE001 - a LAN fault must never trigger a rollback
+        LOG.warning('lan_listener_check_failed port=%s', port)
+
+
 @contextmanager
 def lock():
     path = rooted('/run/viska-server-update.lock')
@@ -280,6 +300,7 @@ def update(*, check: bool = False, force_window: bool = False, client: httpx.Cli
                 systemctl('restart', 'viska-server')
                 if not healthy(client, config):
                     raise RuntimeError('Health gate failed')
+                lan_check(config)
             except BaseException:
                 if switched:
                     switch(current, previous)

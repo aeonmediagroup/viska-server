@@ -45,9 +45,18 @@ Vid intuitiv bearbetning prioriteras klientens egen instruktion, om `allow_clien
 
 Kör `sudo viska-server pair` och skanna QR-koden med Viska Voice, eller klistra in länken i Viska Desktops fält för fjärrvärd. Länken är en hemlighet: `sudo viska-server token rotate` gör tidigare parkopplingar ogiltiga. Tjänsten lyssnar normalt bara på `127.0.0.1:8765`. För privat åtkomst passar **Tailscale serve**; exponera inte port 8765 direkt. För publik åtkomst terminerar **Caddy** HTTPS med rätt domän och begränsning av filstorlek. Ta bort `token` ur proxyloggarnas frågesträngar. Endast `/health` är tillgänglig utan autentisering. Publicera aldrig den administrativa Unix-sockeln.
 
+## Lokalt nätverk utan Tailscale
+
+Valfritt och avstängt som standard: ingenting ändras på en befintlig server förrän du slår på det. `sudo viska-server lan enable` skapar ett självsignerat certifikat (i `/var/lib/viska-server/tls/`), startar en andra lyssnare på port 8766 (`[server.lan]` i `config.toml`) och startar om tjänsten. `sudo viska-server pair` skriver sedan även ut en länk och QR-kod under rubriken "Local network" med `pin=`, så att klienten litar på exakt den här serverns certifikat. Vid installation gör `--expose lan`, `--expose tailscale,lan` eller `--expose caddy,lan` samma sak och öppnar porten i ufw (om ufw är aktivt) endast för 10/8, 172.16/12 och 192.168/16.
+
+- Viska Voice för Android och Viska Desktop måste ha en version som stöder `pin` (0.9.0). Äldre appar misslyckas i TLS-handskakningen och skickar ingenting.
+- Länken innehåller serverns privata IPv4-adress (standardruttens, eller `server.lan.address`). Byter datorn adress via DHCP behöver länken eller adressen uppdateras, men ingen ny parkoppling.
+- Port 8766 ska vara stängd mot internet (brandvägg eller router). Lyssnaren vägrar anslutningar utanför privata nät, men på det lokala nätet är token det enda skyddet. `viska-server doctor` varnar om en nätverksadapter har publik adress.
+- `sudo viska-server lan status` visar adress, port, pin och om lyssnaren svarar. `sudo viska-server tls renew --yes` skapar ett nytt certifikat, och alla lokala parkopplingar måste då göras om. `sudo viska-server lan disable` stänger av igen.
+
 ## Kommandon
 
-`viska-server serve`, `status`, `version`, `doctor`; `config check|show|get SEKTION.NYCKEL|set SEKTION.NYCKEL VÄRDE|edit`; `models list|install ID…|remove ID|use SPRÅK ID|unuse SPRÅK|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `update [--check]`; `migrate` (för uppdateraren). Kommandon som ändrar inställningar kräver root. `config set` och `config edit` behåller kommentarerna i TOML-filen och validerar innan tjänsten läses om.
+`viska-server serve`, `status`, `version`, `doctor`; `config check|show|get SEKTION.NYCKEL|set SEKTION.NYCKEL VÄRDE|edit`; `models list|install ID…|remove ID|use SPRÅK ID|unuse SPRÅK|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (för uppdateraren). Kommandon som ändrar inställningar kräver root. `config set` och `config edit` behåller kommentarerna i TOML-filen och validerar innan tjänsten läses om.
 
 Under `[updates]` kan uppdateringar stå i läget `auto`, `notify` eller `off`. Automatisk installation sker under angivet lokalt tidsfönster. Uppdateraren verifierar Ed25519-signaturen för versionsmanifestet samt paketets storlek och SHA-256, låter aktiva sessioner avslutas och återställer föregående version och konfiguration om hälsokontrollen misslyckas. `sudo viska-server update --check` söker efter en ny version; `sudo viska-server update` startar uppdateringen.
 

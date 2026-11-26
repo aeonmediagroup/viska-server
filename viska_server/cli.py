@@ -17,7 +17,7 @@ from urllib.parse import quote
 import httpx
 import tomlkit
 
-from . import __version__
+from . import __version__, lan, tls
 from .catalog import catalog, install, installed, model_path
 from .config import CONFIG, SECRETS, ConfigError, Settings, migrate, read_secrets, root_path
 from .control import request
@@ -33,11 +33,18 @@ def reload_service() -> None:
         subprocess.run(["systemctl", "reload", "viska-server"], check=True)
 
 
+def restart_service() -> None:
+    # Listener changes need a restart; a reload (SIGHUP) only re-reads settings.
+    if not os.environ.get("VISKA_SERVER_ROOT"):
+        subprocess.run(["systemctl", "restart", "viska-server"], check=True)
+
+
 def config_set(key: str, value: str) -> None:
     root_required()
     section, sep, field = key.partition(".")
     if not sep or not field:
         raise ValueError("Expected SECTION.KEY")
+    nested = field.split(".") if section == "server" and field.startswith("lan.") else None
     path = root_path(CONFIG)
     doc = tomlkit.parse(path.read_text(encoding="utf-8"))
     if section not in doc:
@@ -54,14 +61,58 @@ def config_set(key: str, value: str) -> None:
                 parsed = float(value)
         except ValueError:
             pass
-    doc[section][field] = parsed
-    path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+    if nested is not None:
+        if len(nested) != 2:
+            raise ValueError("Expected server.lan.KEY")
+        _lan_table(doc)[nested[1]] = parsed
+    else:
+        doc[section][field] = parsed
+    path.write_text(_dump_lan(doc) if nested is not None else tomlkit.dumps(doc), encoding="utf-8")
     try:
         Settings.load()
     except Exception:
         path.write_bytes(original)
         raise
     reload_service()
+    if nested is not None:
+        print("Restart the service for local-network changes to take effect: sudo systemctl restart viska-server")
+
+
+def _dump_lan(doc: Any) -> str:
+    # tomlkit puts a new sub-table right against the next header; keep a blank line between them.
+    import re
+    return re.sub(r"(\n\[server\.lan\]\n(?:[^\n\[][^\n]*\n)+)(?=\[)", r"\1\n", tomlkit.dumps(doc))
+
+
+def _lan_table(doc: Any) -> Any:
+    server = doc["server"]
+    table = server.get("lan")
+    if table is None:
+        table = tomlkit.table()
+        server["lan"] = table
+    return table
+
+
+def state_owner() -> tuple[int, int] | None:
+    """The owner of the state directory: the service user, who must read the TLS files."""
+    try:
+        info = root_path("/var/lib/viska-server").stat()
+    except OSError:
+        return None
+    return info.st_uid, info.st_gid
+
+
+def lan_set_enabled(enabled: bool) -> None:
+    path = root_path(CONFIG)
+    original = path.read_bytes()
+    doc = tomlkit.parse(original.decode("utf-8"))
+    _lan_table(doc)["enabled"] = enabled
+    path.write_text(_dump_lan(doc), encoding="utf-8")
+    try:
+        Settings.load()
+    except Exception:
+        path.write_bytes(original)
+        raise
 
 
 def secret_set(key: str, value: str) -> None:
@@ -114,7 +165,17 @@ def serve() -> None:
             # Signal handler only schedules work; parsing is performed on viska-io.
 
     signal.signal(signal.SIGHUP, sighup)
-    uvicorn.run(app, host=settings.server["host"], port=settings.server["port"], workers=1, timeout_keep_alive=5, limit_concurrency=64, ws_max_size=1048576, ws_ping_interval=20, ws_ping_timeout=20, ws_per_message_deflate=False, timeout_graceful_shutdown=30, proxy_headers=True, forwarded_allow_ips="127.0.0.1", access_log=False)
+    options: dict[str, Any] = {"host": settings.server["host"], "port": settings.server["port"], "workers": 1, "timeout_keep_alive": 5, "limit_concurrency": 64, "ws_max_size": 1048576, "ws_ping_interval": 20, "ws_ping_timeout": 20, "ws_per_message_deflate": False, "timeout_graceful_shutdown": 30, "proxy_headers": True, "forwarded_allow_ips": "127.0.0.1", "access_log": False}
+    if not settings.lan["enabled"]:
+        uvicorn.run(app, **options)
+        return
+    # Optional second listener: pinned HTTPS for the local network, in this process and loop.
+    certs: tls.TlsPaths | None
+    try:
+        certs = tls.ensure()
+    except (tls.TlsError, OSError):
+        certs = None
+    asyncio.run(lan.serve_both(app, uvicorn.Config(app, **options), settings, certs))
 
 
 def doctor() -> None:
@@ -123,6 +184,7 @@ def doctor() -> None:
     import subprocess
 
     checks: dict[str, object] = {"os": platform.platform(), "systemd": shutil.which("systemctl"), "nvidia-smi": shutil.which("nvidia-smi"), "rocm": Path("/dev/kfd").exists(), "ffmpeg": shutil.which("ffmpeg"), "tailscale": shutil.which("tailscale"), "caddy": shutil.which("caddy"), "disk_free_gb": shutil.disk_usage(root_path("/var/lib") if root_path("/var/lib").exists() else Path("/")).free // 10**9}
+    config: Settings | None = None
     try:
         config = Settings.load()
         checks["config"] = "valid"
@@ -132,6 +194,8 @@ def doctor() -> None:
         checks["health"] = httpx.get(f"http://127.0.0.1:{config.server['port']}/health", timeout=2).status_code
     except Exception as exc:  # noqa: BLE001 - diagnostic boundary
         checks["config_or_health"] = type(exc).__name__
+    if config is not None and config.lan["enabled"]:
+        checks.update(lan_checks(config))
     try:
         import ctranslate2  # type: ignore[import-untyped]
         checks["ct2_cuda_devices"] = ctranslate2.get_cuda_device_count()
@@ -145,6 +209,25 @@ def doctor() -> None:
                 checks[name] = "unavailable"
     for key, value in checks.items():
         print(f"{key}: {value}")
+
+
+def lan_checks(config: Settings) -> dict[str, object]:
+    """Doctor lines for the local-network listener; only called when it is enabled."""
+    checks: dict[str, object] = {}
+    certs = tls.paths()
+    result, matches = lan.probe_matches(int(config.lan["port"]), certs.cert)
+    checks["lan_listener"] = f"answers with TLS on port {config.lan['port']} (/health {result.health})" if result.tls else "not answering with TLS" if result.listening else "not listening"
+    try:
+        tls.check_pair(certs)
+        checks["lan_certificate"] = "valid"
+    except tls.TlsError as exc:
+        checks["lan_certificate"] = f"unusable ({exc})"
+    except PermissionError:
+        checks["lan_certificate"] = "unreadable (run doctor with sudo)"
+    checks["lan_pin_matches_file"] = matches
+    if lan.public_interface_addresses():
+        checks["lan_warning"] = "the local-network port may be reachable from the internet; restrict it in the firewall"
+    return checks
 
 
 def _duration(seconds: object) -> str:
@@ -232,6 +315,76 @@ def format_status(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def print_link(link: str) -> None:
+    print(link)
+    import qrcode  # type: ignore[import-untyped]
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(link)
+    qr.make(fit=True)
+    qr.print_ascii(invert=True)
+
+
+def print_lan_pairing(settings: Settings) -> None:
+    """The pairing link for the local network, with the certificate pin."""
+    print("\nLocal network")
+    address = lan.detect_address(str(settings.lan["address"]))
+    if address is None:
+        print("No private IPv4 address was found for the default route.\nSet one with: sudo viska-server config set server.lan.address 192.168.x.y")
+        return
+    certs = tls.ensure(owner=state_owner())
+    pin = tls.pin_of_file(certs.cert)
+    print_link(lan.pairing_link(address, int(settings.lan["port"]), settings.token, pin))
+    print(f"Address {address}, port {settings.lan['port']}; works on the same local network only. Keep the port closed to the internet.")
+
+
+def lan_command(action: str, restart: bool) -> None:
+    if action == "enable":
+        settings = Settings.load()
+        certs = tls.ensure(owner=state_owner())
+        lan_set_enabled(True)
+        if restart:
+            restart_service()
+        print(f"Local network enabled on port {settings.lan['port']}. Pin: {tls.pin_of_file(certs.cert)}")
+        print("Run sudo viska-server pair to get the pairing link and QR code. Allow the port in your firewall for the local network only.")
+    elif action == "disable":
+        lan_set_enabled(False)
+        if restart:
+            restart_service()
+        print("Local network disabled. The certificate is kept; firewall rules, if any, are not changed.")
+    else:
+        settings = Settings.load()
+        certs = tls.paths()
+        print(f"Local network: {'enabled' if settings.lan['enabled'] else 'disabled'}")
+        address = lan.detect_address(str(settings.lan["address"]))
+        print(f"Address: {address or 'none found; set server.lan.address'}")
+        print(f"Port: {settings.lan['port']}")
+        try:
+            print(f"Pin: {tls.pin_of_file(certs.cert)}")
+        except tls.TlsError:
+            print("Pin: no certificate yet")
+        if settings.lan["enabled"]:
+            result, matches = lan.probe_matches(int(settings.lan["port"]), certs.cert)
+            if result.tls:
+                print(f"Listener: answers with TLS (/health {result.health}); certificate {'matches' if matches else 'DOES NOT match'} the file")
+            else:
+                print("Listener: not answering" + (" with TLS" if result.listening else ""))
+
+
+def tls_renew(confirmed: bool, restart: bool) -> None:
+    settings = Settings.load()
+    certs = tls.paths()
+    if not settings.lan["enabled"] and not certs.cert.exists():
+        raise ValueError("The local network has not been enabled; run sudo viska-server lan enable")
+    print("WARNING: renewing the certificate invalidates every local-network pairing; all clients must scan the new QR code.")
+    if not confirmed:
+        print("Run again with --yes to renew.")
+        return
+    certs = tls.renew(owner=state_owner())
+    if restart and settings.lan["enabled"]:
+        restart_service()
+    print(f"Certificate renewed. New pin: {tls.pin_of_file(certs.cert)}")
+
+
 def selftest_advice(result: dict[str, object]) -> str:
     detail = str(result.get("error", ""))
     if any(marker in detail.lower() for marker in ("cuda", "cudnn", "nvidia", "library", "nvidia-smi", "unable to load ct2")):
@@ -245,11 +398,13 @@ def selftest_advice(result: dict[str, object]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="viska-server")
-    parser.add_argument("command", choices=["serve", "status", "selftest", "config", "models", "prompt", "token", "pair", "keys", "update", "doctor", "migrate", "version"])
+    parser.add_argument("command", choices=["serve", "status", "selftest", "config", "models", "prompt", "token", "pair", "keys", "update", "doctor", "migrate", "lan", "tls", "version"])
     parser.add_argument("action", nargs="?")
     parser.add_argument("arguments", nargs="*")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--json", action="store_true", help="JSON output for status")
+    parser.add_argument("--yes", action="store_true", help="confirm tls renew")
+    parser.add_argument("--no-restart", action="store_true", help="lan enable/disable: leave the service as it is")
     args = parser.parse_args(argv)
     if args.json and args.command != "status":
         parser.error("--json is only valid with status")
@@ -370,15 +525,20 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "pair":
             root_required()
             settings = Settings.load()
-            if not settings.server["public_url"]:
+            if not settings.server["public_url"] and not settings.lan["enabled"]:
                 raise ValueError("server.public_url must be set")
-            link = f"viska-voice://pair?url={quote(settings.server['public_url'], safe='')}&token={quote(settings.token, safe='')}"
-            print(link)
-            import qrcode  # type: ignore[import-untyped]
-            qr = qrcode.QRCode(border=1)
-            qr.add_data(link)
-            qr.make(fit=True)
-            qr.print_ascii(invert=True)
+            if settings.server["public_url"]:
+                print_link(f"viska-voice://pair?url={quote(settings.server['public_url'], safe='')}&token={quote(settings.token, safe='')}")
+            if settings.lan["enabled"]:
+                print_lan_pairing(settings)
+        elif command == "lan" and action in ("enable", "disable", "status") and not arguments:
+            root_required()
+            lan_command(action, restart=not args.no_restart)
+        elif command == "tls" and action == "renew" and not arguments:
+            root_required()
+            tls_renew(confirmed=args.yes, restart=not args.no_restart)
+            if not args.yes:
+                return 1
         elif command == "keys" and action == "set" and len(arguments) == 1 and arguments[0] in ("ollama", "openai"):
             root_required()
             secret_set("OLLAMA_API_KEY" if arguments[0] == "ollama" else "OPENAI_COMPAT_API_KEY", getpass.getpass("API key: "))

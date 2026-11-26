@@ -181,3 +181,23 @@ def test_update_proceeds_when_the_service_is_not_running(rig, monkeypatch):
     assert updater.update(client=client) == 0
     assert current.resolve().name == '0.3.0'
     assert ('control', 'resume') not in events
+
+
+def test_update_without_lan_never_touches_the_lan_listener(monkeypatch):
+    from viska_server import lan
+    monkeypatch.setattr(lan, 'probe', lambda *a, **k: pytest.fail('LAN probed although it is off'))
+    updater.lan_check({'server': {'port': 8765}})
+    updater.lan_check({'server': {'lan': {'enabled': False}}})
+
+
+def test_lan_failure_after_update_is_logged_and_does_not_roll_back(rig, monkeypatch, caplog):
+    from viska_server import lan
+    _root, _data, events, client, current, config = rig
+    config.write_text(config.read_text() + '[server.lan]\nenabled = true\nport = 9876\n')
+    monkeypatch.setattr(lan, 'probe', lambda port, **k: lan.Probe(listening=False, detail='connection_refused'))
+    monkeypatch.setattr(updater.time, 'sleep', lambda _s: None)
+    with caplog.at_level('WARNING'):
+        assert updater.update(client=client) == 0
+    assert current.resolve().name == '0.3.0'
+    assert 'lan_listener_unhealthy port=9876' in caplog.text
+    assert events.count(('systemctl', ('restart', 'viska-server'))) == 1

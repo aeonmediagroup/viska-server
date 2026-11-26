@@ -18,7 +18,7 @@ rm -rf "$(path /etc/systemd/system/viska-server.service.d)"
 rm -f "$(path /opt/viska-server/bin/viska-server)" "$(path /opt/viska-server/bin/viska-server-updater)" "$(path /usr/local/bin/viska-server)"
 rm -f "$(path /etc/caddy/Caddyfile.d/viska-server.caddy)"
 if command -v caddy >/dev/null 2>&1 && [[ -f $(path /etc/caddy/Caddyfile) ]]; then systemctl reload caddy || :; fi
-if [[ -f $(path /etc/viska-server/install.env) ]] && grep -qx 'EXPOSE=tailscale' "$(path /etc/viska-server/install.env)" && command -v tailscale >/dev/null 2>&1; then
+if [[ -f $(path /etc/viska-server/install.env) ]] && grep -Eqx 'EXPOSE=tailscale(,lan)?' "$(path /etc/viska-server/install.env)" && command -v tailscale >/dev/null 2>&1; then
     if [[ $YES == 1 ]]; then
         echo 'Tailscale serve was not reset; run tailscale serve reset after checking for other services.'
     else
@@ -26,6 +26,13 @@ if [[ -f $(path /etc/viska-server/install.env) ]] && grep -qx 'EXPOSE=tailscale'
         answer=; IFS= read -r answer < /dev/tty || :
         if [[ $answer == [yY]* ]]; then tailscale serve reset; fi
     fi
+fi
+# Remove exactly the firewall rules install.sh added for the local-network listener.
+INSTALL_ENV=$(path /etc/viska-server/install.env)
+if [[ -f $INSTALL_ENV ]] && grep -Eq '^EXPOSE=(lan|.*,lan)$' "$INSTALL_ENV" && command -v ufw >/dev/null 2>&1; then
+    LAN_PORT=$(sed -n 's/^LAN_PORT=\([0-9][0-9]*\)$/\1/p' "$INSTALL_ENV" | head -n 1)
+    LAN_PORT=${LAN_PORT:-8766}
+    for lan_net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do ufw delete allow from "$lan_net" to any port "$LAN_PORT" proto tcp || :; done
 fi
 if [[ $PURGE == 1 ]]; then
     rm -rf "$(path /opt/viska-server)" "$(path /etc/viska-server)" "$(path /var/lib/viska-server)" "$(path /var/lib/viska-server-updater)"

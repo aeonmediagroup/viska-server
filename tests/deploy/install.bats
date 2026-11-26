@@ -29,6 +29,8 @@ done
 /usr/bin/install "${args[@]}"
 SH
   export SELFTEST_CALLS="$BATS_TEST_TMPDIR/selftest-calls"
+  export VISKA_CALLS="$BATS_TEST_TMPDIR/viska-calls"
+  export UFW_LOG="$BATS_TEST_TMPDIR/ufw-calls"
   cat > "$STUB/python3" <<'SH'
 #!/bin/bash
 if [[ ${1:-} == -m && ${2:-} == venv && ${3:-} != --help ]]; then
@@ -40,6 +42,7 @@ exit 0
 PY
   cat > "$3/bin/viska-server" <<'PY'
 #!/bin/sh
+printf '%s\n' "$*" >> "${VISKA_CALLS:-/dev/null}"
 if [ "$1" = selftest ]; then
   printf 'called\n' >> "$SELFTEST_CALLS"
   if [ "${SELFTEST_FAIL:-0}" = 1 ]; then printf 'RuntimeError: CUDA unavailable\n' >&2; exit 1; fi
@@ -144,4 +147,79 @@ SH
   run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --ct2-wheel "$WHEEL"
   [ "$status" -eq 0 ]
   grep -q '^SupplementaryGroups=video render' "$VISKA_SERVER_ROOT/etc/systemd/system/viska-server.service.d/20-rocm.conf"
+}
+
+# `! grep` does not fail a bats test under errexit; this does.
+absent() { if [ -e "$2" ] && grep -q -- "$1" "$2"; then return 1; fi; }
+
+use_active_ufw() {
+  cat > "$STUB/ufw" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$UFW_LOG"
+if [ "$1" = status ]; then echo 'Status: active'; fi
+exit 0
+SH
+  chmod +x "$STUB/ufw"
+}
+
+@test 'default install leaves the local network off and install.env as before' {
+  use_active_ufw
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VISKA_SERVER_ROOT/etc/viska-server/install.env")" = "$(printf 'ACCEL=cuda\nEXPOSE=tailscale\nPUBLIC_URL=https://viska.ts.net')" ]
+  absent '^lan ' "$VISKA_CALLS"
+  absent 'server.lan' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+  absent allow "$UFW_LOG"
+  [ ! -e "$VISKA_SERVER_ROOT/var/lib/viska-server/tls" ]
+}
+
+@test 'second run of the installer does not switch the local network on' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  before=$(cat "$VISKA_SERVER_ROOT/etc/viska-server/config.toml")
+  : > "$VISKA_CALLS"
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  [ "$before" = "$(cat "$VISKA_SERVER_ROOT/etc/viska-server/config.toml")" ]
+  absent '^lan ' "$VISKA_CALLS"
+  absent LAN "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+}
+
+@test 'expose lan enables the certificate and opens the port to private networks only' {
+  use_active_ufw
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --expose lan
+  [ "$status" -eq 0 ]
+  grep -qx 'lan enable --no-restart' "$VISKA_CALLS"
+  grep -qx 'allow from 10.0.0.0/8 to any port 8766 proto tcp' "$UFW_LOG"
+  grep -qx 'allow from 172.16.0.0/12 to any port 8766 proto tcp' "$UFW_LOG"
+  grep -qx 'allow from 192.168.0.0/16 to any port 8766 proto tcp' "$UFW_LOG"
+  [ "$(grep -c '^allow' "$UFW_LOG")" -eq 3 ]
+  grep -qx 'EXPOSE=lan' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  grep -qx 'LAN_PORT=8766' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  [[ "$output" == *'exposure=lan'* ]]
+}
+
+@test 'expose tailscale,lan keeps Tailscale and adds the local network' {
+  use_active_ufw
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --expose tailscale,lan
+  [ "$status" -eq 0 ]
+  grep -qx 'EXPOSE=tailscale,lan' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  grep -qx 'PUBLIC_URL=https://viska.ts.net' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  grep -qx 'lan enable --no-restart' "$VISKA_CALLS"
+}
+
+@test 'expose lan without an active firewall adds no rules' {
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$UFW_LOG"\nif [ "$1" = status ]; then echo "Status: inactive"; fi\n' > "$STUB/ufw"
+  chmod +x "$STUB/ufw"
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --expose lan
+  [ "$status" -eq 0 ]
+  absent '^allow' "$UFW_LOG"
+}
+
+@test 'invalid exposure values are still refused' {
+  for value in lan,tailscale tailscale,lan,lan wan 'lan;x'; do
+    run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --expose "$value"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'Invalid exposure'* ]]
+  done
 }

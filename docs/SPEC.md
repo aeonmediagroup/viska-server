@@ -28,8 +28,9 @@ All decisions below are final unless marked *open*.
 | `/etc/viska-server/config.toml` | root:viska-server 0640 | the admin config (commented, see §5) |
 | `/etc/viska-server/secrets.env` | root:viska-server 0640 | `VISKA_SERVER_TOKEN=`, `OLLAMA_API_KEY=`, `OPENAI_COMPAT_API_KEY=` |
 | `/etc/viska-server/prompts/{sv,en}.txt` | root:viska-server 0640 | optional prompt overrides (absent or empty = bundled) |
-| `/etc/viska-server/install.env` | root 0644 | install profile: `ACCEL=cuda\|rocm\|cpu`, `EXPOSE=tailscale\|caddy\|none`, `PUBLIC_URL=` |
+| `/etc/viska-server/install.env` | root 0644 | install profile: `ACCEL=cuda\|rocm\|cpu`, `EXPOSE=tailscale\|caddy\|none` (optionally with `lan`, see §14), `PUBLIC_URL=`, and `LAN_PORT=` only when `lan` was chosen |
 | `/var/lib/viska-server/` | viska-server 0750 (StateDirectory) | `models/<id>/`, `hf/`, `state.json` (measured VRAM per model, schema) |
+| `/var/lib/viska-server/tls/` | viska-server 0700 | `host.key` (0600) and `host.crt` (0644) for the optional local-network listener (§14); exists only after `lan enable` |
 | `/var/lib/viska-server-updater/` | root 0700 | `state.json` (last seq, bad versions), downloads |
 | `/run/viska-server/control.sock` | viska-server 0660 (RuntimeDirectory) | local control socket (§9) |
 
@@ -131,6 +132,13 @@ port = 8765
 public_url = ""              # shown by `viska-server pair`; set by the installer
 max_sessions = 4
 progressive = false          # allow "transcribe while speaking" for clients that ask for it
+
+# Optional: HTTPS on the local network with a pinned self-signed certificate (§14).
+# The table is absent unless `viska-server lan enable` (or the installer's `lan`) wrote it.
+# [server.lan]
+# enabled = false            # off unless true; the loopback listener above is unaffected
+# port = 8766                # 1-65535, different from server.port
+# address = ""               # IPv4 used in the pairing link; empty = the default route's private address
 
 [languages]
 # language code = catalog model id. No language is mandatory; one multilingual model may serve several.
@@ -332,11 +340,14 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 | `prompt show [sv\|en]` / `prompt edit [sv\|en]` / `prompt reset [sv\|en]` | `edit` pre-fills the bundled prompt |
 | `token show` | needs root; prints a warning first |
 | `token rotate` | writes secrets.env, reloads; warns that clients must re-pair |
-| `pair` | pairing link `viska-voice://pair?url=…&token=…` plus a terminal QR code (`qrcode` ASCII); needs root |
+| `pair` | pairing link `viska-voice://pair?url=…&token=…` plus a terminal QR code (`qrcode` ASCII); needs root. With the local network on it also prints, under the heading "Local network", a second link with `&pin=cert-sha256:…` and its QR code |
+| `lan enable` / `lan disable` | create the certificate and set `[server.lan] enabled`, then restart the service (`--no-restart` skips the restart; the installer uses it); the certificate is kept on `disable`; needs root |
+| `lan status` | enabled or not, the address that goes in the link, the port, the pin, and whether the listener answers with TLS and a matching certificate; needs root |
+| `tls renew --yes` | new key and certificate, then restart; every local-network pairing must be redone. Without `--yes` it only prints this warning and exits 1 |
 | `keys set ollama\|openai` | reads the key from stdin without echo, writes secrets.env, reloads |
 | `update` | `systemctl start viska-server-update.service`, then follows the journal |
 | `update --check` | asks the updater for the available version without installing |
-| `doctor` | checks: OS, systemd, driver and `nvidia-smi`, CUDA libraries importable, `ctranslate2.get_cuda_device_count()`, ROCm devices, config validity, mapped models installed, port listening, `/health`, Tailscale/Caddy status, disk space in `/var/lib`, clock sync |
+| `doctor` | checks: OS, systemd, driver and `nvidia-smi`, CUDA libraries importable, `ctranslate2.get_cuda_device_count()`, ROCm devices, config validity, mapped models installed, port listening, `/health`, Tailscale/Caddy status, disk space in `/var/lib`, clock sync; with the local network on also: the listener answers with TLS, the certificate is readable and matches its key, the served certificate matches `host.crt`, and a warning when any adapter has a public IPv4 address |
 | `migrate` | run by the updater: migrates config schema and state |
 | `version` | |
 
@@ -382,6 +393,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
        Open ufw 80/443 if ufw is active, and reload Caddy.
   10. After readiness, run `viska-server selftest` and include its output in the summary. Exit nonzero with an explicit installed-but-not-transcribing warning when readiness or inference fails. Run `viska-server pair` when `public_url` is configured; otherwise print the local address and instructions to set an address before pairing.
   11. Write install.env and enable the update timer.
+  12. **`--expose` with `lan`** (`lan`, `tailscale,lan`, `caddy,lan`; nothing else changes without it): run `viska-server lan enable --no-restart` before the first start, and when ufw is active allow the listener port (`[server.lan] port`, default 8766) from `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` only, with `ufw allow from <net> to any port <port> proto tcp`. `install.env` gets `EXPOSE=lan` (or `tailscale,lan`, `caddy,lan`) and `LAN_PORT=<port>`. `viska-server pair` runs at the end.
 
 **Units (`deploy/systemd/`):**
 - `viska-server.service`:
@@ -408,7 +420,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
    - **On failure:** switch `current` back, restore the config backup, restart, add the version to `bad_versions`, log an ERROR and exit 1.
    - **On success:** store the seq and keep the previous release plus the current one; delete older releases.
 
-**`deploy/uninstall.sh`:** stops and disables the units and removes them, the launcher and the symlink. `--purge` also removes `/opt/viska-server`, `/etc/viska-server`, `/var/lib/viska-server` and the user. It never touches Caddy or Tailscale config beyond our own snippet and `tailscale serve reset` (that one only after a prompt).
+**`deploy/uninstall.sh`:** stops and disables the units and removes them, the launcher and the symlink. `--purge` also removes `/opt/viska-server`, `/etc/viska-server`, `/var/lib/viska-server` and the user. It never touches Caddy or Tailscale config beyond our own snippet and `tailscale serve reset` (that one only after a prompt). When `install.env` records `lan` and ufw exists, it deletes exactly the three rules above for the recorded `LAN_PORT`.
 
 **Release (`scripts/release.py`, on the developer Mac):**
 - Builds the wheel (`python -m build`).
@@ -436,6 +448,51 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
   - control socket: drain/resume, peercred check mocked
   - updater: signature ok or bad, downgrade refused, sha mismatch, drain refusal, rollback on a failed health gate (all with a fake filesystem root and stubbed systemctl)
   - sdnotify
+  - local network (`tests/test_lan.py`, `tests/deploy/*.bats`): with `[server.lan]` absent there is no second listener, no TLS file, an unchanged pairing link and an unchanged `install.env`; certificate extensions, key mode and exclusive create, pin format; real TLS on 127.0.0.1 (plain HTTP refused, 401 on a wrong token, `/v1/local/proof` 404, forwarding headers ignored); the private-peer filter; a busy port or unreadable certificate leaves the loopback listener running; SIGTERM and SIGINT stop both servers; `lan`/`tls` commands; installer ufw rules and their removal
   - **soak** (`tests/test_soak.py`): 2 000 WS dictations plus 2 000 uploads by default (`SOAK_N` env to raise) against FakeEngine. Assert that `threading.active_count()` stays stable (±2) and that tracemalloc growth is under 20 MB.
 - **Shell:** `shellcheck deploy/*.sh` and `bats tests/deploy/`, with `install.sh` run against `VISKA_SERVER_ROOT=<tmp>` (every absolute path is prefixed) and stub commands on PATH.
 - **Gate:** `ruff check . && mypy viska_server && pytest`, plus `shellcheck` and `bats` when installed.
+
+## 14. Local network with a pinned certificate (optional, off by default)
+
+Viska Server can also be reached directly on the user's own network, without Tailscale, over HTTPS with a
+certificate it creates itself. Clients trust that exact certificate through a pin in the pairing link. The
+protocol side is in `docs/HOST_PROTOCOL.md` ("Extensions in 0.9.0"). Tailscale and Caddy keep working as before.
+
+**Off means unchanged.** Without `[server.lan] enabled = true` the service behaves exactly as before: one
+listener on `server.host:server.port`, no certificate file, no extra port, no firewall change, an unchanged
+pairing link. A config without `[server.lan]` loads without a warning. The updater, `migrate` and a re-run of
+`install.sh` never switch it on and never write `[server.lan]`; only `lan enable` and `--expose …lan` do.
+
+- **Config:** `[server.lan] enabled` (default false), `port` (default 8766; 1-65535 and different from `server.port`), `address`
+  (empty, or a 10/8, 172.16/12, 192.168/16 or 169.254/16 IPv4 address used in the link).
+- **Certificate:** `/var/lib/viska-server/tls/host.crt` and `host.key`, owned by the service user, directory 0700, key 0600 and
+  written with exclusive create (never overwritten). ECDSA P-256, self-signed with SHA-256, valid until 9999-12-31 23:59:59 UTC,
+  `basicConstraints` critical CA:FALSE, `keyUsage` critical digitalSignature, `extendedKeyUsage` serverAuth, a subject key
+  identifier and `subjectAltName` DNS:viska-host.invalid (no IP address: the pin is the identity). `serve` creates the pair if it is
+  missing while `lan.enabled` is true. The key is never logged or printed.
+- **Pin:** `cert-sha256:<base64url, no padding, of the SHA-256 of the DER certificate>`; `viska-server lan status` and `pair` show it.
+- **Listener:** a second uvicorn server in the same process and event loop, on IPv4 `0.0.0.0:<port>`, TLS 1.2 and 1.3 only, started
+  after the loopback server is up (and its lifespan has run once, for both). Plain HTTP is never served on it. SIGTERM and SIGINT
+  stop both servers (the process owns the handlers; uvicorn's own are disabled); `sd_notify` READY and the watchdog come from the
+  one application lifespan and are unchanged. If the port is busy or the certificate cannot be used, the service logs
+  `lan_listener_failed reason=port_in_use|bind_failed|certificate_unavailable|listener_stopped|listener_error` and carries on with the
+  loopback listener alone.
+- **Same API, same token rules.** The only unauthenticated route is still `/health`. The LAN application is the same ASGI app wrapped
+  in a guard that (1) answers 403 to peers outside 10/8, 172.16/12, 192.168/16, 169.254/16 and 127/8 (a WebSocket upgrade is refused
+  before it is accepted, which the server answers with 403), (2) answers 404 to `/v1/local/proof` (a desktop-host route; Viska Server
+  has none), and (3) drops `X-Forwarded-For` and the other forwarding headers: on this listener the peer address is the only client
+  address, so the rate limit on failed tokens cannot be dodged with a header.
+- **Pairing address:** `lan.address` if set; otherwise the default route's IPv4 address found with a UDP `connect(("192.0.2.1", 9))`
+  and `getsockname()` (no packet is sent), unless it is in 100.64.0.0/10 (Tailscale), 169.254.0.0/16, 127.0.0.0/8 or not private. If
+  none qualifies, `pair` says that `server.lan.address` must be set.
+- **Updater:** the health gate is unchanged. When the local network is on, the updater also checks the LAN listener (TLS plus `/health`)
+  for up to about 20 s and only logs `lan_listener_unhealthy`; a LAN fault never causes a rollback. An updater that predates this
+  version does not check it at all.
+
+**Security boundaries.** The listener is for the local network only: the peer filter is a second line, not the first, so port 8766 must be
+closed to the internet in the firewall (the installer opens it to the three private ranges only when ufw is active) and `doctor`
+warns when an adapter has a public IPv4 address. On the LAN the token is the only barrier: anyone on the network can reach `/health`
+and try tokens (256-bit, with the usual per-IP failure limit). The certificate proves which host answers; it does not hide the port. `tls renew` creates a new key and certificate
+(restart included) and invalidates every local-network pairing, like `token rotate` does for the token. The key and certificate are
+replaced one after the other; the service reads them only when it starts, and `ensure` refuses a half pair.

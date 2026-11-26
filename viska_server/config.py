@@ -1,6 +1,7 @@
 """Validated schema-one TOML configuration and secret loading."""
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ class Settings:
     limits: dict[str, Any] = field(default_factory=lambda: {"max_audio_seconds": 600, "idle_timeout_seconds": 30, "max_upload_mb": 64, "auth_failures_per_minute": 10})
     meetings: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "max_seconds": 14400, "max_upload_mb": 1024, "max_jobs": 2})
     updates: dict[str, Any] = field(default_factory=lambda: {"mode": "auto", "window": "03:00-05:00", "manifest_url": "https://getviska.app/server/manifest.json"})
+    # Optional pinned-HTTPS listener for the local network ([server.lan]); off unless enabled.
+    lan: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "port": 8766, "address": ""})
 
     def model_for(self, language: str | None) -> str:
         mapping = self.languages
@@ -80,11 +83,16 @@ class Settings:
             raise ConfigError("schema must be 1")
         defaults = cls()
         values: dict[str, Any] = {}
+        lan_supplied: object = {}
         for section in ("server", "languages", "memory", "device", "proofread", "limits", "meetings", "updates"):
             template = getattr(defaults, "device_config" if section == "device" else section)
             supplied = raw.get(section, {})
             if not isinstance(supplied, dict):
                 raise ConfigError(f"[{section}] must be a table")
+            if section == "server":
+                # [server.lan] is parsed on its own below; it is not a server setting.
+                lan_supplied = supplied.get("lan", {})
+                supplied = {k: v for k, v in supplied.items() if k != "lan"}
             for unknown in supplied.keys() - template.keys() if section != "languages" else ():
                 log.warning("unknown_config_key section=%s key=%s", section, unknown)
             merged = template | supplied
@@ -109,6 +117,7 @@ class Settings:
             log.warning("unknown_config_key key=%s", unknown)
         if not 1 <= values["server"]["port"] <= 65535 or not values["server"]["max_sessions"]:
             raise ConfigError("server port or max_sessions is invalid")
+        values["lan"] = _load_lan(lan_supplied, values["server"]["port"])
         if values["device_config"]["device"] not in ("auto", "cuda", "rocm", "cpu") or values["device_config"]["compute_type"] not in ("auto", "int8_float16", "float16", "int8", "float32"):
             raise ConfigError("invalid device or compute type")
         if values["proofread"]["provider"] not in ("ollama_cloud", "ollama_local", "openai_compatible"):
@@ -136,6 +145,34 @@ class Settings:
         if len(token) < 32:
             raise ConfigError("VISKA_SERVER_TOKEN requires at least 32 characters")
         return cls(token=token, ollama_api_key=secrets.get("OLLAMA_API_KEY", ""), openai_api_key=secrets.get("OPENAI_COMPAT_API_KEY", ""), **values)
+
+
+_LAN_ADDRESS_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))
+
+
+def valid_lan_address(value: str) -> bool:
+    """True for an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16."""
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return any(address in network for network in _LAN_ADDRESS_NETWORKS)
+
+
+def _load_lan(supplied: object, server_port: int) -> dict[str, Any]:
+    if not isinstance(supplied, dict):
+        raise ConfigError("[server.lan] must be a table")
+    template: dict[str, Any] = {"enabled": False, "port": 8766, "address": ""}
+    for unknown in supplied.keys() - template.keys():
+        log.warning("unknown_config_key section=server.lan key=%s", unknown)
+    merged = template | supplied
+    if type(merged["enabled"]) is not bool or type(merged["port"]) is not int or not isinstance(merged["address"], str):
+        raise ConfigError("server.lan has an invalid value")
+    if not 1 <= merged["port"] <= 65535 or merged["port"] == server_port:
+        raise ConfigError("server.lan.port must be 1-65535 and differ from server.port")
+    if merged["address"] and not valid_lan_address(merged["address"]):
+        raise ConfigError("server.lan.address must be empty or a private IPv4 address")
+    return merged
 
 
 def read_secrets() -> dict[str, str]:

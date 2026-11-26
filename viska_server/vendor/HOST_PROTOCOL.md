@@ -164,3 +164,58 @@ Optional, and offered by Viska Server only (the Desktop host does not offer it).
   `max_audio_seconds * 16000` bytes (`too_long`). A stream that yields no audio gives
   `bad_request` with `invalid audio`.
 - Clients fall back to PCM16 when `opus` is not listed.
+
+## Extensions in 0.9.0: local network with a pinned certificate
+
+Optional. A host can also be reached directly on the user's own local network, without
+Tailscale, over HTTPS with a certificate the host creates itself. Clients trust exactly that
+host through a pin carried in the pairing link. Tailscale and Caddy keep working as before.
+
+**Certificate (host).**
+- Created once, when the local network is first enabled. The key is ECDSA P-256 and the
+  certificate is self-signed with SHA-256, valid until 9999-12-31 (RFC 5280 "no well-defined
+  expiration").
+- Extensions: `basicConstraints` critical `CA:FALSE`, `keyUsage` critical `digitalSignature`,
+  `extendedKeyUsage` `serverAuth`, `subjectKeyIdentifier`, and `subjectAltName` with the fixed
+  name `DNS:viska-host.invalid`. No IP addresses: the pin is the identity, so an address change
+  never requires a new certificate.
+- The private key is written once with exclusive create and mode 0600 (POSIX), and is never
+  logged. "Renew certificate" creates a new key and certificate; every local-network pairing
+  must then be redone, like after renewing the token.
+
+**Pin.** `cert-sha256:<base64url without padding of the SHA-256 of the DER-encoded certificate>`,
+43 characters after the prefix. Clients compare it in constant time.
+
+**Listener (host).**
+- The local-network listener is separate from the loopback listener that `tailscale serve` and
+  Caddy forward to. It is off by default, binds IPv4 `0.0.0.0` (no IPv6), and uses port 8766 by
+  default. It speaks TLS 1.2 or 1.3 only; plain HTTP is never served on it.
+- It serves the same API and token rules as above, except that `/v1/local/proof` does not exist
+  on it (404).
+- Requests from peers outside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 and
+  127.0.0.0/8 get HTTP 403 (WebSocket: the upgrade is refused with 403). A busy port for this
+  listener never stops the loopback listener.
+
+**Pairing link.** A host on the local network adds `pin` to its link:
+`viska-voice://pair?url=https%3A%2F%2F192.168.1.20%3A8766&token=…&pin=cert-sha256%3A<…>`.
+- `url` must be `https` when `pin` is present. A link with `pin` and an `http` url, or with a
+  `pin` that is not a valid pin, is not a pairing link; it is never read as a link without pin.
+- The url carries an IPv4 address, because Android resolves `.local` names only from version 12.
+  The host picks the address of its default-route interface and lets the user choose another.
+
+**Pinned connections (clients).**
+- With a pin, the client completes the TLS handshake and compares the SHA-256 of the server's
+  leaf certificate with the pin **before it sends any request byte**, on every new connection
+  (HTTP and WebSocket). Hostname, CA chain and validity dates are not checked, because the pin
+  already identifies the host. Without a pin the client verifies certificates normally.
+- A mismatch is its own error, `pin_mismatch`, shown as "This host's certificate has changed.
+  Scan its QR code again." Clients never offer to trust the new certificate.
+- Clients bypass HTTP proxies for pinned hosts.
+- The address of a pinned host is only a locator. Changing it (for example after a new DHCP
+  lease) keeps the token and the pin.
+- Clients tell a timeout ("the host does not answer on the local network; check that both
+  devices are on the same network and that the host's firewall allows port 8766") apart from
+  `pin_mismatch` and from 401.
+
+Old clients ignore `pin` and then fail the TLS handshake, so nothing is sent unencrypted or to
+the wrong host.

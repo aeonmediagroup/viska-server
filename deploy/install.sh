@@ -14,7 +14,7 @@ fail() { printf 'Viska Server: %s\n' "$*" >&2; exit 1; }
 ask() { local reply; printf '%s ' "$1" > /dev/tty; IFS= read -r reply < /dev/tty || :; printf '%s' "$reply"; }
 confirm() { local reply; [ "$YES" = 1 ] && return 0; reply=$(ask "$1 [y/N]"); [[ $reply == [yY]* ]]; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "Missing required command: $1"; }
-YES=0 EXPOSE='' ACCEL=auto DOMAIN='' PUBLIC_PORT=443 LANGS=sv,en HOME_MODEL='' BUDGET=1500 WHEEL='' CT2_WHEEL='' PUBKEY_FILE=''
+YES=0 LAN=0 EXPOSE='' ACCEL=auto DOMAIN='' PUBLIC_PORT=443 LANGS=sv,en HOME_MODEL='' BUDGET=1500 WHEEL='' CT2_WHEEL='' PUBKEY_FILE=''
 MANIFEST_URL=https://getviska.app/server/manifest.json
 MODEL_SV='' MODEL_EN='' MODEL_AUTO=''
 while (($#)); do
@@ -25,7 +25,7 @@ while (($#)); do
             (($# >= 2)) || fail "Missing argument for $1"
             flag=$1 value=$2; shift 2
             case $flag in
-                --expose) EXPOSE=$value ;; --accel) ACCEL=$value ;; --domain) DOMAIN=$value; EXPOSE=caddy ;;
+                --expose) EXPOSE=$value; if [[ $value == lan || $value == *,lan ]]; then LAN=1; fi ;; --accel) ACCEL=$value ;; --domain) DOMAIN=$value; EXPOSE=caddy ;;
                 --public-port) PUBLIC_PORT=$value ;; --languages) LANGS=$value ;; --home) HOME_MODEL=$value ;;
                 --budget) BUDGET=$value ;; --wheel) WHEEL=$value ;; --manifest-url) MANIFEST_URL=$value ;;
                 --ct2-wheel) CT2_WHEEL=$value ;; --pubkey-file) PUBKEY_FILE=$value ;;
@@ -51,11 +51,17 @@ done
 [[ $PUBLIC_PORT == 443 || $PUBLIC_PORT == 8443 || $PUBLIC_PORT == 10000 ]] || fail 'Invalid public port'
 [[ $BUDGET =~ ^[0-9]+$ ]] || fail 'Budget must be a nonnegative integer'
 [[ $ACCEL =~ ^(auto|cuda|rocm|cpu)$ ]] || fail 'Invalid accelerator'
-[[ -z $EXPOSE || $EXPOSE =~ ^(tailscale|caddy|none)$ ]] || fail 'Invalid exposure'
+EXPOSE_PATTERN='^((tailscale|caddy|none)(,lan)?|lan)$'
+[[ -z $EXPOSE || $EXPOSE =~ $EXPOSE_PATTERN ]] || fail 'Invalid exposure'
 [[ $MANIFEST_URL == https://* ]] || { [[ -n $WHEEL ]] || fail 'Manifest URL must use HTTPS'; }
 [ -z "$DOMAIN" ] || [[ $DOMAIN =~ ^[[:alnum:]-]+(\.[[:alnum:]-]+)+$ ]] || fail 'Invalid domain'
 [ "$(id -u)" -eq 0 ] || fail 'Run as root (sudo)'
 need python3; need openssl; need systemctl; need apt-get
+# The optional local-network listener (lan) is opt-in: without it nothing below changes.
+if ((LAN)); then
+    EXPOSE=${EXPOSE%,lan}
+    if [[ $EXPOSE == lan ]]; then EXPOSE=none; fi
+fi
 if [ -z "$ROOT" ]; then
     [ -d /run/systemd/system ] || fail 'systemd is required'
     # shellcheck disable=SC1091
@@ -317,9 +323,32 @@ PY
     fi
     MODEL_SV=${preserved[0]} MODEL_EN=${preserved[1]} MODEL_AUTO=${preserved[2]}
 fi
+if ((LAN)); then
+    # Opt-in local network: create the certificate, switch the listener on, open the port to private networks.
+    "$RELEASE/bin/python" -m viska_server lan enable --no-restart || fail 'Could not enable the local network'
+    LAN_PORT=$("$TOML_PYTHON" - "$ETC/config.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+with open(sys.argv[1], "rb") as config_file:
+    print(tomllib.load(config_file).get("server", {}).get("lan", {}).get("port", 8766))
+PY
+)
+    [[ $LAN_PORT =~ ^[0-9]+$ ]] || fail 'Invalid local-network port in config.toml'
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
+        for lan_net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do ufw allow from "$lan_net" to any port "$LAN_PORT" proto tcp; done
+    fi
+fi
 # One-time changes to a kept config, such as progressive transcription on since 0.3.1.
 "$RELEASE/bin/python" -m viska_server migrate || fail 'Could not update config.toml'
-printf 'ACCEL=%s\nEXPOSE=%s\nPUBLIC_URL=%s\n' "$ACCEL" "$EXPOSE" "$PUBLIC_URL" > "$ETC/install.env"
+EXPOSE_LABEL=$EXPOSE
+if ((LAN)); then
+    if [[ $EXPOSE == none ]]; then EXPOSE_LABEL=lan; else EXPOSE_LABEL=$EXPOSE,lan; fi
+fi
+printf 'ACCEL=%s\nEXPOSE=%s\nPUBLIC_URL=%s\n' "$ACCEL" "$EXPOSE_LABEL" "$PUBLIC_URL" > "$ETC/install.env"
+if ((LAN)); then printf 'LAN_PORT=%s\n' "$LAN_PORT" >> "$ETC/install.env"; fi
 chmod 0644 "$ETC/install.env"
 for unit in viska-server.service viska-server-update.service viska-server-update.timer; do
     install -m 0644 "$DEPLOY_DIR/systemd/$unit" "$(path "/etc/systemd/system/$unit")"
@@ -355,7 +384,7 @@ if [[ $READY == 1 ]]; then
     fi
 fi
 systemctl enable --now viska-server-update.timer
-printf '\nViska Server %s installed; accelerator=%s, exposure=%s, URL=%s\nSelftest: %s\n' "$VERSION" "$ACCEL" "$EXPOSE" "${PUBLIC_URL:-local only}" "$SELFTEST_RESULT"
+printf '\nViska Server %s installed; accelerator=%s, exposure=%s, URL=%s\nSelftest: %s\n' "$VERSION" "$ACCEL" "$EXPOSE_LABEL" "${PUBLIC_URL:-local only}" "$SELFTEST_RESULT"
 if [[ -n ${INITIAL_SEQ:-} && ! -f $(path /var/lib/viska-server-updater/state.json) ]]; then
     printf '{"seq":%s,"bad_versions":[]}\n' "$INITIAL_SEQ" > "$(path /var/lib/viska-server-updater/state.json)"
     chmod 0600 "$(path /var/lib/viska-server-updater/state.json)"
@@ -370,7 +399,7 @@ with open(sys.argv[1], "rb") as config_file:
     print(tomllib.load(config_file).get("server", {}).get("public_url", ""))
 PY
 )
-if [[ -n $configured_url ]]; then
+if [[ -n $configured_url ]] || ((LAN)); then
     "$(path /opt/viska-server/bin/viska-server)" pair
 else
     printf 'Service: %s; local address: http://127.0.0.1:8765\nSet server.public_url and run sudo viska-server pair to pair a client.\n' "$(systemctl is-active viska-server.service || printf unknown)"
