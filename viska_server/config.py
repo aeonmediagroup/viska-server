@@ -160,16 +160,23 @@ def valid_lan_address(value: str) -> bool:
 
 
 def _load_lan(supplied: object, server_port: int) -> dict[str, Any]:
-    if not isinstance(supplied, dict):
-        raise ConfigError("[server.lan] must be a table")
     template: dict[str, Any] = {"enabled": False, "port": 8766, "address": ""}
+    if not isinstance(supplied, dict):
+        # Before 0.4.0 `lan` under [server] was just an unknown key: keep it a warning, so an
+        # existing config never stops the service after an update.
+        log.warning("unknown_config_key section=server key=lan")
+        return template
     for unknown in supplied.keys() - template.keys():
         log.warning("unknown_config_key section=server.lan key=%s", unknown)
     merged = template | supplied
     if type(merged["enabled"]) is not bool or type(merged["port"]) is not int or not isinstance(merged["address"], str):
         raise ConfigError("server.lan has an invalid value")
-    if not 1 <= merged["port"] <= 65535 or merged["port"] == server_port:
-        raise ConfigError("server.lan.port must be 1-65535 and differ from server.port")
+    if not 1 <= merged["port"] <= 65535:
+        raise ConfigError("server.lan.port must be 1-65535")
+    # Only an enabled listener can collide; a disabled one must never reject a config that
+    # was valid before 0.4.0 (for example server.port = 8766).
+    if merged["enabled"] and merged["port"] == server_port:
+        raise ConfigError("server.lan.port must differ from server.port")
     if merged["address"] and not valid_lan_address(merged["address"]):
         raise ConfigError("server.lan.address must be empty or a private IPv4 address")
     return merged

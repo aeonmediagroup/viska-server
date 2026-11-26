@@ -2,11 +2,15 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.0] - 2026-11-26
 
 ### Added
 - **Local network without Tailscale (optional, off by default).** `sudo viska-server lan enable` (or `install.sh --expose lan`, `tailscale,lan`, `caddy,lan`) creates a self-signed certificate (ECDSA P-256, valid until 9999-12-31) in `/var/lib/viska-server/tls/` and starts a second listener on `0.0.0.0:8766` with TLS 1.2/1.3 only, next to the loopback listener. `viska-server pair` then also prints a "Local network" link and QR code with `pin=cert-sha256:…`, which Viska Voice and Viska Desktop 0.9.0 use to trust exactly this server. The listener serves the same API and token rules, refuses peers outside private networks with 403, ignores `X-Forwarded-For`, and never stops the loopback listener if its port is busy or its certificate is unusable. New commands: `lan enable|disable|status` and `tls renew --yes`; `doctor` checks the listener and warns about public addresses; the installer opens the port in ufw for the private ranges only and uninstall removes those rules. See `docs/SPEC.md` §14 and `docs/HOST_PROTOCOL.md` ("Extensions in 0.9.0").
 - Nothing changes without it: a config without `[server.lan]` loads silently, runs one listener as before, creates no certificate and keeps the pairing link as it was. Updates and re-runs of the installer never switch it on.
+
+### Fixed
+- A config that was valid before 0.4.0 stays valid: `server.port = 8766` is only refused when the local network is enabled on the same port, and an old unknown `lan` key under `[server]` is a warning, not an error.
+- Uninstall also finds the local-network firewall rules when `install.env` was rewritten by a later installer run.
 
 ## [0.3.2] - 2026-11-16
 

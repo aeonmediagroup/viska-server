@@ -44,3 +44,14 @@ setup() {
   [ "$status" -eq 0 ]
   [ ! -e "$UFW_LOG" ]
 }
+
+@test 'uninstall finds the local-network port in the config when install.env was rewritten' {
+  export UFW_LOG="$BATS_TEST_TMPDIR/ufw-calls"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$UFW_LOG"\n' > "$STUB/ufw"
+  chmod +x "$STUB/ufw"
+  printf 'ACCEL=cuda\nEXPOSE=tailscale\nPUBLIC_URL=\n' > "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  printf 'schema = 1\n[server]\nport = 8765\n\n[server.lan]\nenabled = true\nport = 8771\n\n[updates]\nmode = "auto"\n' > "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+  run bash "$REPO/deploy/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  [ "$(sort "$UFW_LOG")" = "$(printf 'delete allow from 10.0.0.0/8 to any port 8771 proto tcp\ndelete allow from 172.16.0.0/12 to any port 8771 proto tcp\ndelete allow from 192.168.0.0/16 to any port 8771 proto tcp')" ]
+}

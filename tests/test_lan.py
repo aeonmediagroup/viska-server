@@ -110,8 +110,8 @@ def test_lan_section_is_validated(root, caplog):
     assert settings.lan == {"enabled": True, "port": 9000, "address": "192.168.1.20"}
     assert "unknown_config_key" not in caplog.text
     for body in (
-        "[server.lan]\nport = 8765\n",  # same as server.port
-        "[server]\nport = 8766\n",  # server.port collides with the default LAN port
+        "[server.lan]\nenabled = true\nport = 8765\n",  # same as server.port
+        "[server]\nport = 8766\n[server.lan]\nenabled = true\n",  # collides with the default LAN port
         "[server.lan]\nport = 0\n",
         "[server.lan]\nport = 70000\n",
         "[server.lan]\nport = \"8766\"\n",
@@ -119,7 +119,6 @@ def test_lan_section_is_validated(root, caplog):
         "[server.lan]\naddress = \"8.8.8.8\"\n",
         "[server.lan]\naddress = \"fe80::1\"\n",
         "[server.lan]\naddress = \"not an address\"\n",
-        "[server]\nlan = 1\n",
     ):
         write_config(root, body)
         with pytest.raises(ConfigError):
@@ -653,10 +652,10 @@ def test_tls_renew_refuses_when_lan_was_never_enabled(root, capsys):
 
 
 def test_config_set_reaches_the_lan_table(root, capsys):
-    write_config(root, "[server]\nport = 8765\n")
+    write_config(root, "[server]\nport = 8765\n[server.lan]\nenabled = true\n")
     assert cli.main(["config", "set", "server.lan.port", "9100"]) == 0
     assert Settings.load().lan["port"] == 9100
-    assert cli.main(["config", "set", "server.lan.port", "8765"]) == 78  # collides with server.port; rolled back
+    assert cli.main(["config", "set", "server.lan.port", "8765"]) == 78  # an enabled listener collides with server.port; rolled back
     assert Settings.load().lan["port"] == 9100
 
 
@@ -677,3 +676,14 @@ def test_doctor_reports_the_lan_listener_and_public_interfaces(root, monkeypatch
     assert "lan_pin_matches_file: False" in out
     assert "lan_warning: the local-network port may be reachable from the internet; restrict it in the firewall" in out
     assert "203.0.113.5" not in out
+
+
+def test_configs_valid_before_lan_stay_valid(root, caplog):
+    # A server already on port 8766, and an old unknown `lan` key, must keep starting.
+    for body, port in (("[server]\nport = 8766\n", 8766), ("[server]\nlan = \"office\"\n", 8765),
+                       ("[server]\nlan = 1\n", 8765), ("[server.lan]\nport = 8765\n", 8765)):
+        write_config(root, body)
+        with caplog.at_level("WARNING"):
+            settings = Settings.load()
+        assert settings.server["port"] == port
+        assert settings.lan["enabled"] is False
