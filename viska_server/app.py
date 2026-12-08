@@ -337,7 +337,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             install_profile = ""
         if device == "cuda" and (current.device == "rocm" or "ACCEL=rocm" in install_profile.splitlines()):
             device = "rocm"
-        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else []) + (["meetings", "diarize"] if meetings_available() else [])}
+        result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "max_prompt_chars": current.proofread["max_prompt_chars"], "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else []) + (["meetings", "diarize"] if meetings_available() else [])}
         if not available:
             result["proofread_reason"] = proof_status()["reason"]
         return result

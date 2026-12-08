@@ -40,7 +40,7 @@ class Settings:
     languages: dict[str, str] = field(default_factory=lambda: {"sv": "kb-whisper-medium-ct2", "en": "whisper-medium-en-ct2", "auto": ""})
     memory: dict[str, Any] = field(default_factory=lambda: {"home_model": "kb-whisper-medium-ct2", "gpu_budget_mb": 1500, "keep_home_on_gpu": True, "reserve_mb": 512, "unload_after_minutes": 30, "return_home_after_minutes": 10, "max_parked_models": 1})
     device_config: dict[str, Any] = field(default_factory=lambda: {"device": "auto", "compute_type": "auto", "gpu_index": 0})
-    proofread: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "provider": "ollama_cloud", "model": "", "base_url": "", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0, "allow_client_prompt": True, "max_prompt_chars": 4000, "local_vram_mb": 0})
+    proofread: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "provider": "ollama_cloud", "model": "", "base_url": "", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0, "allow_client_prompt": True, "max_prompt_chars": 16000, "local_vram_mb": 0})
     limits: dict[str, Any] = field(default_factory=lambda: {"max_audio_seconds": 600, "idle_timeout_seconds": 30, "max_upload_mb": 64, "auth_failures_per_minute": 10})
     meetings: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "max_seconds": 14400, "max_upload_mb": 1024, "max_jobs": 2})
     updates: dict[str, Any] = field(default_factory=lambda: {"mode": "auto", "window": "03:00-05:00", "manifest_url": "https://getviska.app/server/manifest.json"})

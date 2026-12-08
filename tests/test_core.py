@@ -78,6 +78,7 @@ def test_health_and_auth(client):
     data = client.get("/health").json()
     assert (data["product"], data["version"], data["ready"]) == ("viska-server", __version__, True)
     assert data["max_audio_seconds"] == 600
+    assert data["max_prompt_chars"] == 16000
     assert client.get("/v1/models").status_code == 401
     assert client.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
     for _ in range(11):
@@ -431,7 +432,7 @@ def test_openai_prompt_reaches_engine_and_is_limited(client, monkeypatch):
 
 def test_http_upload_size_enforced(client, monkeypatch):
     monkeypatch.setattr("viska_server.app.decode_audio", lambda _data, _limit: np.zeros(16000, dtype=np.float32))
-    response = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"x" * 400, "audio/wav")}, data={"prompt": "x" * 4001})
+    response = client.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {TOKEN}"}, files={"file": ("a.wav", b"x" * 400, "audio/wav")}, data={"prompt": "x" * 16001})
     assert response.status_code == 400
 
 
@@ -733,7 +734,7 @@ def test_prompt_priority_and_health_cache(settings, installed_models, monkeypatc
 def test_ws_rejects_overlong_prompt_and_cancel(client):
     headers = {"Authorization": f"Bearer {TOKEN}"}
     with client.websocket_connect("/v1/dictate", headers=headers) as ws:
-        ws.send_json({"type": "start", "prompt": "x" * 4001})
+        ws.send_json({"type": "start", "prompt": "x" * 16001})
         assert ws.receive_json()["code"] == "bad_request"
     with client.websocket_connect("/v1/dictate", headers=headers) as ws:
         ws.send_json({"type": "start", "lang": "sv"})
