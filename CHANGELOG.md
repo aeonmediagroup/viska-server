@@ -2,6 +2,11 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+- **Cancelling a meeting job no longer waits for it.** `DELETE /v1/meetings/{id}` raises the job's cancel flag and answers 202 `{"id":…,"status":"cancelling"}` at once instead of blocking until the work stopped (a long transcription or diarization could keep the request open for minutes). `GET` shows `cancelling` and then `cancelled`, never a result; the job stops its ffmpeg decode (the process is killed), between ASR chunks, before diarization and inside it, and a cancelled job can no longer end as `done`. A finished job is still removed by `DELETE` with 204. See `docs/SPEC.md` §4.
+
 ## [0.4.0] - 2026-11-26
 
 ### Added

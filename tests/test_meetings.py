@@ -117,7 +117,13 @@ def test_cancel_and_failure_cleanup(tmp_path, monkeypatch):
         identifier = response.json()["id"]
         assert started.wait(3)
         assert client.post("/v1/meetings", headers=HEADERS, content=wav()).status_code == 429
+        begun = time.monotonic()
+        cancelled = client.delete(f"/v1/meetings/{identifier}", headers=HEADERS)
+        assert time.monotonic() - begun < 1  # it does not wait for the blocked diarization
+        assert cancelled.status_code == 202
+        assert cancelled.json() == {"id": identifier, "status": "cancelling"}
         release.set()
+        assert poll(client, identifier)["status"] == "cancelled"
         assert client.delete(f"/v1/meetings/{identifier}", headers=HEADERS).status_code == 204
         assert not list((tmp_path / "var/lib/viska-server/meetings").iterdir())
         invalid = client.post("/v1/meetings", headers=HEADERS, content=b"invalid")
@@ -125,6 +131,115 @@ def test_cancel_and_failure_cleanup(tmp_path, monkeypatch):
         assert not list((tmp_path / "var/lib/viska-server/meetings").iterdir())
         assert client.post("/v1/meetings", headers=HEADERS,
                            content=b"x" * 1048577).status_code == 413
+
+
+class SlowScheduler(FakeScheduler):
+    """Fake ASR that waits (without blocking the event loop) until released."""
+
+    def __init__(self):
+        super().__init__()
+        import threading
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    async def transcribe_segments(self, model, audio, language, session):
+        import asyncio
+        self.started.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.01)
+        return await super().transcribe_segments(model, audio, language, session)
+
+
+def test_delete_answers_at_once_while_asr_runs_and_the_job_never_finishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("VISKA_SERVER_ROOT", str(tmp_path))
+    monkeypatch.setattr("viska_server.app.installed", lambda _: True)
+    diarized = []
+    monkeypatch.setattr("viska_server.app.run_diarize",
+                        lambda *args, **kwargs: diarized.append(1) or [Turn(0, 1, 1)])
+    scheduler = SlowScheduler()
+    settings = Settings(token=TOKEN, meetings=Settings().meetings | {"max_jobs": 1})
+    with TestClient(create_app(settings, scheduler, FakeProvider(), control_socket=False)) as client:
+        identifier = client.post("/v1/meetings", headers=HEADERS, content=wav()).json()["id"]
+        assert scheduler.started.wait(3)
+        begun = time.monotonic()
+        response = client.delete(f"/v1/meetings/{identifier}", headers=HEADERS)
+        assert time.monotonic() - begun < 1
+        assert (response.status_code, response.json()) == (202, {"id": identifier, "status": "cancelling"})
+        assert client.delete(f"/v1/meetings/{identifier}", headers=HEADERS).status_code == 202  # idempotent
+        shown = client.get(f"/v1/meetings/{identifier}", headers=HEADERS).json()
+        assert shown["status"] == "cancelling" and "result" not in shown
+        # The slot is still taken until the work has really stopped.
+        assert client.post("/v1/meetings", headers=HEADERS, content=wav()).status_code == 429
+        scheduler.release.set()
+        result = poll(client, identifier)
+        assert result["status"] == "cancelled" and "result" not in result
+        assert diarized == []  # no diarization after the cancel
+        assert not list((tmp_path / "var/lib/viska-server/meetings").iterdir())
+        assert client.post("/v1/meetings", headers=HEADERS, content=wav()).status_code == 202
+
+
+def test_cancel_stops_diarization_through_its_callback(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setenv("VISKA_SERVER_ROOT", str(tmp_path))
+    monkeypatch.setattr("viska_server.app.installed", lambda _: True)
+    running = threading.Event()
+    stopped = threading.Event()
+
+    def diarization(*_args, cancelled, **_kwargs):
+        running.set()
+        for _ in range(300):
+            if cancelled():
+                stopped.set()
+                return []  # what the real diarize does once its callback returned 1
+            time.sleep(0.01)
+        return [Turn(0, 1, 1)]
+
+    monkeypatch.setattr("viska_server.app.run_diarize", diarization)
+    with TestClient(create_app(Settings(token=TOKEN), FakeScheduler(), FakeProvider(), control_socket=False)) as client:
+        identifier = client.post("/v1/meetings", headers=HEADERS, content=wav()).json()["id"]
+        assert running.wait(3)
+        begun = time.monotonic()
+        assert client.delete(f"/v1/meetings/{identifier}", headers=HEADERS).status_code == 202
+        assert time.monotonic() - begun < 1
+        assert poll(client, identifier)["status"] == "cancelled"
+        assert stopped.is_set()
+
+
+def test_cancel_kills_a_running_ffmpeg(tmp_path, monkeypatch):
+    import os
+    import stat
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pidfile = tmp_path / "ffmpeg.pid"
+    fake = bin_dir / "ffmpeg"
+    fake.write_text(f'#!/bin/sh\necho $$ > "{pidfile}"\nexec sleep 60\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("VISKA_SERVER_ROOT", str(tmp_path))
+    monkeypatch.setattr("viska_server.app.installed", lambda _: True)
+    scheduler = FakeScheduler()
+    with TestClient(create_app(Settings(token=TOKEN), scheduler, FakeProvider(), control_socket=False)) as client:
+        identifier = client.post("/v1/meetings", headers=HEADERS, content=b"audio").json()["id"]
+        for _ in range(200):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.02)
+        pid = int(pidfile.read_text())
+        os.kill(pid, 0)  # running
+        begun = time.monotonic()
+        assert client.delete(f"/v1/meetings/{identifier}", headers=HEADERS).status_code == 202
+        assert time.monotonic() - begun < 1
+        assert poll(client, identifier)["status"] == "cancelled"
+        assert scheduler.calls == 0
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("ffmpeg was left running")
+        assert not list((tmp_path / "var/lib/viska-server/meetings").iterdir())
 
 
 def test_config_meetings(tmp_path, monkeypatch):

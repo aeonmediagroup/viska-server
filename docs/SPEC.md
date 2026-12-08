@@ -88,6 +88,11 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 - **`POST /v1/audio/transcriptions`**: OpenAI-compatible multipart transcription fields are described below.
   - Size is enforced on bytes actually streamed: `max_upload_mb`, default 64 → 413 `too_long`.
   - The upload is decoded by an ffmpeg pipe with decoding capped at `max_audio_seconds + 1` and PCM reading capped at `max_audio_seconds`; nothing is written to disk.
+- **`POST|GET|DELETE /v1/meetings`** (auth; needs ffmpeg and sherpa-onnx, listed as `meetings` in `/health` features): meeting and interview transcription with speakers.
+  - `POST` takes the recording as the raw body (`language`, `num_speakers` 1–10 and `diarize` in the query) and answers 202 `{"id":…,"status":"queued"}`; at most `[meetings] max_jobs` unfinished jobs (429 `busy`).
+  - `GET /v1/meetings/{id}` returns `status` (`queued`, `transcribing`, `diarizing`, `cancelling`, `done`, `error`, `cancelled`), `progress` (0–1), `error` (`too_long`, `bad_audio`, `internal`) and, when `done`, `result` (`language`, `duration`, `speakers`, `segments` with `start`, `end`, `speaker`, `text`, and a plain `text`). Jobs live in memory and expire an hour after they finished.
+  - `DELETE /v1/meetings/{id}` never waits for the work. A job that is still running gets its cancel flag raised and the answer is 202 `{"id":…,"status":"cancelling"}` at once (repeating it gives the same answer); `GET` shows `cancelling` until the job has stopped and then `cancelled`, without a `result`. A finished job (`done`, `error`, `cancelled`) is removed and answered with 204; an unknown id is 404.
+  - The flag is checked while ffmpeg decodes the upload (the process is killed), between the two-minute ASR chunks, before diarization and inside it (the progress callback returns 1). A cancelled job never becomes `done`, and its uploaded file is removed when it has stopped. A `cancelling` job still occupies its slot until then.
 - **Client prompt semantics:** the prompt replaces the system prompt for the intuitive level. The server
   still adds the `<dictation>` frame and the unwrapping, so a client prompt can never disable the
   data framing.

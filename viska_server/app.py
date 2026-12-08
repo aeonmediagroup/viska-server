@@ -51,6 +51,10 @@ def language(value: Any) -> str | None:
     return value.split("-")[0].lower()
 
 
+class MeetingCancelled(Exception):
+    """The meeting job was cancelled while it was running."""
+
+
 class AudioTooLong(ValueError):
     pass
 
@@ -598,13 +602,30 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                                 headers={"WWW-Authenticate": "Bearer"})
         return None
 
-    def decode_meeting(path: str, max_seconds: int) -> np.ndarray:
+    def decode_meeting(path: str, max_seconds: int, cancelled: threading.Event) -> np.ndarray:
         command = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-t", str(max_seconds + 1),
                    "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
+        timeout = max(120, max_seconds // 2)
         # Decode into a bounded disk file instead of capturing up to 900 MiB of PCM in a pipe.
         with tempfile.TemporaryFile(dir=meeting_dir) as output:
-            subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL,
-                                    timeout=max(120, max_seconds // 2), check=True)
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    try:
+                        code = process.wait(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancelled.is_set():
+                            raise MeetingCancelled from None
+                        if time.monotonic() >= deadline:
+                            raise
+            finally:
+                if process.poll() is None:  # cancelled or timed out: stop ffmpeg now
+                    process.kill()
+                    process.wait()
+            if code != 0:
+                raise subprocess.CalledProcessError(code, command)
             output.seek(0)
             audio = np.frombuffer(output.read(), dtype="<f4").copy()
         if len(audio) > max_seconds * SAMPLE_RATE:
@@ -616,8 +637,10 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         job = meetings[key]
         loop = asyncio.get_running_loop()
         try:
+            if job["cancel"].is_set():
+                return  # cancelled while queued; "cancelling" stays until the finally below
             job["status"] = "transcribing"
-            audio = await loop.run_in_executor(io, decode_meeting, path, config.meetings["max_seconds"])
+            audio = await loop.run_in_executor(io, decode_meeting, path, config.meetings["max_seconds"], job["cancel"])
             if job["cancel"].is_set():
                 return
             duration = len(audio) / SAMPLE_RATE
@@ -666,6 +689,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                              "text": to_text(assigned, "Speaker")}
             job["status"] = "done"
             job["progress"] = 1.0
+        except MeetingCancelled:
+            pass  # the finally below turns "cancelling" into "cancelled"
         except AudioTooLong:
             job["error"], job["status"] = "too_long", "error"
         except subprocess.CalledProcessError:
@@ -683,12 +708,15 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             except FileNotFoundError:
                 pass
             if job["cancel"].is_set():
+                # Whatever the job was doing when it stopped, it never ends as done.
                 job["status"] = "cancelled"
                 job.pop("result", None)
+                job.pop("error", None)
             job["updated"] = time.monotonic()
             meeting_tasks.pop(key, None)
 
     def job_slots_busy() -> bool:
+        # A "cancelling" job still occupies its slot until its work has really stopped.
         return sum(job["status"] not in ("done", "error", "cancelled") for job in meetings.values()) >= current.meetings["max_jobs"]
 
     @app.post("/v1/meetings")
@@ -770,12 +798,15 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         job = meetings.get(meeting_id)
         if job is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
+        if job["status"] in ("done", "error", "cancelled"):
+            meetings.pop(meeting_id, None)
+            return Response(status_code=204)
+        # Do not wait for the work: raise the flag and answer. The job notices it between
+        # steps (ffmpeg decode, ASR chunks, diarization), stops, and becomes "cancelled".
         job["cancel"].set()
-        task = meeting_tasks.get(meeting_id)
-        if task is not None:
-            await asyncio.shield(task)
-        meetings.pop(meeting_id, None)
-        return Response(status_code=204)
+        job["status"] = "cancelling"
+        job["updated"] = time.monotonic()
+        return JSONResponse({"id": meeting_id, "status": "cancelling"}, status_code=202)
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request) -> Response:
