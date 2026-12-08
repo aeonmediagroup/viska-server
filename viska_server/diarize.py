@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tarfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +30,11 @@ EMBEDDING_SHA256 = "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a
 EMBEDDING_SIZE = 40257283
 EMBEDDING_MODEL = "nemo_en_titanet_small.onnx"
 CLUSTER_THRESHOLD = 0.9
+# Reading turns: the same speaker is not glued across a pause longer than this.
+TURN_MAX_GAP_SECONDS = 8.0
+# Subtitle cues (SRT/VTT) are kept short enough to read on a screen.
+SUBTITLE_MAX_CHARS = 84
+SUBTITLE_MAX_SECONDS = 6.0
 
 
 @dataclass(frozen=True)
@@ -242,10 +248,78 @@ def assign_speakers(segments: list[tuple[float, float, str]], turns: list[Turn])
     return assigned
 
 
-def merge_consecutive(segments: list[Segment]) -> list[Segment]:
+def _speaker_for_span(start: float, end: float, turns: list[Turn]) -> int:
+    """Greatest overlap, or the temporally nearest turn (same rule as assign_speakers)."""
+    if not turns:
+        return 1
+
+    def overlap(turn: Turn) -> float:
+        return max(0.0, min(end, turn.end) - max(start, turn.start))
+
+    winner = max(turns, key=overlap)
+    if overlap(winner) == 0:
+        winner = min(
+            turns, key=lambda turn: (max(turn.start - end, start - turn.end, 0), turn.start)
+        )
+    return winner.speaker
+
+
+# Words further apart than this are not glued into one segment, even for one speaker.
+WORD_JOIN_MAX_GAP_SECONDS = 1.0
+
+
+def assign_speakers_by_words(
+    words: list[tuple[float, float, str, int]], turns: list[Turn], joiner: str = " "
+) -> list[Segment]:
+    """Give every word its speaker, then rebuild segments that never span a speaker change.
+
+    ``words`` are ``(start, end, text, segment_index)``. Consecutive words are joined
+    when they share speaker and segment index and lie at most one second apart, so a
+    segment is split exactly where the speaker changes. ``joiner`` is "" for languages
+    written without spaces (Chinese, Japanese).
+    """
+    assigned: list[Segment] = []
+    last_key: tuple[int, int] | None = None
+    for start, end, text, index in words:
+        speaker = _speaker_for_span(start, end, turns)
+        if (
+            assigned
+            and last_key == (speaker, index)
+            and start - assigned[-1][1] <= WORD_JOIN_MAX_GAP_SECONDS
+        ):
+            first_start, _previous_end, _speaker, joined = assigned[-1]
+            assigned[-1] = (first_start, end, speaker, f"{joined}{joiner}{text}")
+        else:
+            assigned.append((start, end, speaker, text))
+        last_key = (speaker, index)
+    return assigned
+
+
+def renumber_speakers(segments: list[Segment]) -> list[Segment]:
+    """Number speakers 1, 2, … by first appearance among segments that have text.
+
+    The diarizer numbers speakers by their first turn, which may hold no words; the
+    first speaker anyone reads must be 1. Speaker 0 (not identified) is left alone.
+    """
+    numbers: dict[int, int] = {}
+    for _start, _end, speaker, text in segments:
+        if speaker and text.strip():
+            numbers.setdefault(speaker, len(numbers) + 1)
+    for _start, _end, speaker, _text in segments:
+        if speaker:
+            numbers.setdefault(speaker, len(numbers) + 1)
+    return [(start, end, numbers.get(speaker, 0), text) for start, end, speaker, text in segments]
+
+
+def merge_consecutive(segments: list[Segment], max_gap: float | None = None) -> list[Segment]:
+    """Join consecutive segments of one speaker; a pause over ``max_gap`` starts a new turn."""
     merged: list[Segment] = []
     for start, end, speaker, text in segments:
-        if merged and merged[-1][2] == speaker:
+        if (
+            merged
+            and merged[-1][2] == speaker
+            and (max_gap is None or start - merged[-1][1] <= max_gap)
+        ):
             previous = merged[-1]
             merged[-1] = (previous[0], end, speaker, f"{previous[3]} {text}".strip())
         else:
@@ -292,4 +366,138 @@ def to_vtt(
         f"{_clock(start, '.')} --> {_clock(end, '.')}\n"
         f"{_line(speaker, text, speaker_label, show_speakers)}"
         for start, end, speaker, text in segments
+    )
+
+
+# -- documents: reading turns (txt, Markdown) and short subtitle cues (SRT, VTT) ----------
+
+
+def clock(seconds: float) -> str:
+    """``HH:MM:SS`` of a time offset."""
+    return _clock(seconds)[:8]
+
+
+def _turn_header(start: float, speaker: int, speaker_label: str, show_speakers: bool) -> str:
+    stamp = clock(start)
+    return f"{stamp} · {speaker_label} {speaker}" if show_speakers else stamp
+
+
+def to_turn_text(
+    turns: list[Segment], speaker_label: str = "Person", *, show_speakers: bool = True
+) -> str:
+    """One block per turn: ``00:12:34 · Person 2`` then the words, a blank line between."""
+    return "\n\n".join(
+        f"{_turn_header(start, speaker, speaker_label, show_speakers)}\n{text}"
+        for start, _, speaker, text in turns
+    )
+
+
+def to_markdown(
+    turns: list[Segment],
+    title: str,
+    speaker_label: str = "Person",
+    *,
+    show_speakers: bool = True,
+) -> str:
+    """A heading with the title, then a bold ``**00:12:34 · Person 2**`` line per turn."""
+    blocks = [f"# {title}"] + [
+        f"**{_turn_header(start, speaker, speaker_label, show_speakers)}**\n\n{text}"
+        for start, _, speaker, text in turns
+    ]
+    return "\n\n".join(blocks)
+
+
+_SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s)")
+
+
+def _cut_point(text: str, limit: int) -> int:
+    """Where to cut ``text`` (longer than ``limit``): sentence end, else comma, else space."""
+    window = text[: limit + 1]
+    ends = [m.end() for m in _SENTENCE_END.finditer(window)]
+    if ends:
+        return ends[-1]
+    floor = max(1, limit * 3 // 10)  # a comma this early would leave a sliver cue
+    commas = [
+        i + 1
+        for i, char in enumerate(window)
+        if char in ",;" and i + 1 >= floor and i + 1 < len(window) and window[i + 1].isspace()
+    ]
+    if commas:
+        return commas[-1]
+    spaces = [i for i, char in enumerate(window) if char.isspace() and i >= 1]
+    return spaces[-1] if spaces else limit
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    pieces: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = _cut_point(rest, limit)
+        piece = rest[:cut].strip()
+        if piece:
+            pieces.append(piece)
+        rest = rest[cut:].strip()
+    if rest:
+        pieces.append(rest)
+    return pieces
+
+
+def split_subtitles(
+    segments: list[Segment],
+    speaker_label: str = "Person",
+    *,
+    show_speakers: bool = True,
+    max_chars: int = SUBTITLE_MAX_CHARS,
+    max_seconds: float = SUBTITLE_MAX_SECONDS,
+) -> list[tuple[float, float, str]]:
+    """Cut segments into short cues of at most ``max_chars`` characters and ``max_seconds``.
+
+    Cuts fall at a sentence end, else a comma, else a space. A segment's time is shared
+    between its cues in proportion to their characters, so the cues run in order inside the
+    segment's own interval. With speakers shown every cue starts with ``Person 2: `` and the
+    character limit counts that label.
+    """
+    cues: list[tuple[float, float, str]] = []
+    for start, end, speaker, raw in segments:
+        text = " ".join(raw.split())
+        if not text:
+            continue
+        prefix = f"{speaker_label} {speaker}: " if show_speakers else ""
+        duration = max(0.0, end - start)
+        limit = max(10, max_chars - len(prefix))
+        if duration > max_seconds:
+            # Time follows characters (a cue carries the space that follows it), so this
+            # keeps every cue within ``max_seconds``.
+            limit = max(10, min(limit, int(len(text) * max_seconds / duration) - 1))
+        pieces = _split_text(text, limit)
+        weights = [len(piece) + (index < len(pieces) - 1) for index, piece in enumerate(pieces)]
+        total = sum(weights)
+        done = 0
+        for piece, weight in zip(pieces, weights, strict=True):
+            cue_start = start + duration * done / total
+            done += weight
+            cue_end = end if done == total else start + duration * done / total
+            cues.append((cue_start, cue_end, prefix + piece))
+    return cues
+
+
+def to_subtitle_srt(
+    segments: list[Segment], speaker_label: str = "Person", *, show_speakers: bool = True
+) -> str:
+    return "\n\n".join(
+        f"{index}\n{_clock(start, ',')} --> {_clock(end, ',')}\n{text}"
+        for index, (start, end, text) in enumerate(
+            split_subtitles(segments, speaker_label, show_speakers=show_speakers), 1
+        )
+    )
+
+
+def to_subtitle_vtt(
+    segments: list[Segment], speaker_label: str = "Person", *, show_speakers: bool = True
+) -> str:
+    return "WEBVTT\n\n" + "\n\n".join(
+        f"{_clock(start, '.')} --> {_clock(end, '.')}\n{text}"
+        for start, end, text in split_subtitles(
+            segments, speaker_label, show_speakers=show_speakers
+        )
     )

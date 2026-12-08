@@ -4,10 +4,14 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
 ### Fixed
 - **A long custom proofreading prompt no longer fails the dictation.** `max_prompt_chars` defaulted to 4,000 characters, and a longer client prompt was answered with `bad_request`, so a client with a longer custom prompt lost every dictation to this server. The default is now 16,000, and `/health` advertises the limit as `max_prompt_chars`; Viska 0.9.2 does not send a prompt longer than it. A `config.toml` that sets `max_prompt_chars` explicitly keeps its value.
 ### Changed
 - **Cancelling a meeting job no longer waits for it.** `DELETE /v1/meetings/{id}` raises the job's cancel flag and answers 202 `{"id":…,"status":"cancelling"}` at once instead of blocking until the work stopped (a long transcription or diarization could keep the request open for minutes). `GET` shows `cancelling` and then `cancelled`, never a result; the job stops its ffmpeg decode (the process is killed), between ASR chunks, before diarization and inside it, and a cancelled job can no longer end as `done`. A finished job is still removed by `DELETE` with 204. See `docs/SPEC.md` §4.
+- **Shorter, stricter intuitive proofreading prompts.** The Swedish and English intuitive prompts are the ones from Viska 0.9.2, less than half their former length: false starts are removed as before, sentences that must stay untouched stay untouched, and dictated instructions for another AI assistant are written down instead of carried out. Both fit the 4,000-character limit of older clients.
+- `viska_server/diarize.py` is synced from Viska 0.9.2. It adds word-level speaker assignment, which the server does not use yet; meeting results are unchanged.
 
 ## [0.4.0] - 2026-11-26
 
