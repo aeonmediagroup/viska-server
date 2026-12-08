@@ -6,6 +6,8 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ### Fixed
 - **A long custom proofreading prompt no longer fails the dictation.** `max_prompt_chars` defaulted to 4,000 characters, and a longer client prompt was answered with `bad_request`, so a client with a longer custom prompt lost every dictation to this server. The default is now 16,000, and `/health` advertises the limit as `max_prompt_chars`; Viska 0.9.2 does not send a prompt longer than it. A `config.toml` that sets `max_prompt_chars` explicitly keeps its value.
+### Changed
+- **Cancelling a meeting job no longer waits for it.** `DELETE /v1/meetings/{id}` raises the job's cancel flag and answers 202 `{"id":…,"status":"cancelling"}` at once instead of blocking until the work stopped (a long transcription or diarization could keep the request open for minutes). `GET` shows `cancelling` and then `cancelled`, never a result; the job stops its ffmpeg decode (the process is killed), between ASR chunks, before diarization and inside it, and a cancelled job can no longer end as `done`. A finished job is still removed by `DELETE` with 204. See `docs/SPEC.md` §4.
 
 ## [0.4.0] - 2026-11-26
 
