@@ -68,7 +68,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.3.2","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.3.2","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -77,7 +77,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   (`gpu`, `cpu_parked`, `loading`, `unloaded`, `failed`) and a top-level `home`.
   `host_models` is the `[languages]` mapping and `effective` is what serves each language now.
 - **`WS /v1/dictate`**: as in the protocol.
-  - `start` accepts optional `prompt` (string, ≤ `max_prompt_chars`) and `progressive` (bool).
+  - `start` accepts optional `prompt` (string, ≤ `max_prompt_chars`, default 16,000, advertised in `/health`) and `progressive` (bool).
   - `end` accepts optional `prompt` (it overrides the value from `start`).
   - `ready` and the `too_long` WebSocket error include `"max_audio_seconds": int`, the configured host audio-length limit in seconds. Clients should treat this field as optional for compatibility with older hosts.
   - `/health` also includes this public limit; clients should treat it as optional.

@@ -125,7 +125,10 @@ fields or message types they do not recognize.
   beforehand whether its own proofreading or translation prompt applies.
 - WS `start` accepts optional `"prompt":"..."` and `"progressive":true`. WS `end` accepts
   `"prompt":"..."`, replacing any prompt from `start`. Multipart POST accepts `prompt`.
-  Prompts must be strings of at most 4,000 characters; otherwise `bad_request`. A nonempty
+  Prompts must be strings no longer than the host's limit; otherwise `bad_request`. Since
+  Viska 0.9.2 and Viska Server 0.4.1, `/health` advertises the limit as `"max_prompt_chars"`
+  (16,000). A host without the field accepts 4,000 characters, and clients do not send a
+  longer prompt to it (the host then proofreads with its own prompt). A nonempty
   client prompt replaces the intuitive system prompt only when `host_allow_client_prompt` is on;
   the host's own custom prompt is next in priority, then the bundled intuitive prompt. The
   `<dictation>` frame and response unwrapping always remain in force. A disallowed prompt is

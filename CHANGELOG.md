@@ -2,6 +2,11 @@
 
 All notable changes to Viska Server are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- **A long custom proofreading prompt no longer fails the dictation.** `max_prompt_chars` defaulted to 4,000 characters, and a longer client prompt was answered with `bad_request`, so a client with a longer custom prompt lost every dictation to this server. The default is now 16,000, and `/health` advertises the limit as `max_prompt_chars`; Viska 0.9.2 does not send a prompt longer than it. A `config.toml` that sets `max_prompt_chars` explicitly keeps its value.
+
 ## [0.4.0] - 2026-11-26
 
 ### Added
