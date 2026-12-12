@@ -91,7 +91,7 @@ def test_lifecycle_auth_and_cleanup(tmp_path, monkeypatch):
         result = poll(client, identifier)
         assert result["status"] == "done", result
         assert result["result"]["segments"][0]["speaker"] == 1
-        assert result["result"]["text"].startswith("[00:00:00] Speaker 1:")
+        assert result["result"]["text"].startswith("[00:00:00] Person 1:")
         assert scheduler.calls == 1
         assert not list((tmp_path / "var/lib/viska-server/meetings").iterdir())
         assert client.delete(f"/v1/meetings/{identifier}", headers=HEADERS).status_code == 204

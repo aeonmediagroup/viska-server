@@ -686,7 +686,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                              "speakers": len({segment[2] for segment in assigned}),
                              "segments": [{"start": a, "end": b, "speaker": n, "text": text}
                                           for a, b, n, text in assigned],
-                             "text": to_text(assigned, "Speaker")}
+                             "text": to_text(assigned, "Person")}
             job["status"] = "done"
             job["progress"] = 1.0
         except MeetingCancelled:

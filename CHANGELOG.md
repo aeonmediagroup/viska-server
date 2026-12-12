@@ -4,6 +4,9 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+### Changed
+- **Meeting transcripts label speakers "Person 1", "Person 2"** in the plain-text `text` field, as Viska shows them, instead of "Speaker 1". The structured segments are unchanged.
+
 ## [0.4.2] - 2026-12-12
 
 ### Fixed
