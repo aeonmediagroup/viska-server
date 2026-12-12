@@ -4,6 +4,11 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-12
+
+### Fixed
+- **Proofreading no longer leaves "…" thought breaks.** The bundled Swedish and English prompts are the ones from Viska 0.9.3: Intuitive never writes three dots, not even at the very end, and Grammar removes pause marks and keeps the new wording after a clear restart while still keeping filler words. A client that sends its own prompt is unaffected.
+
 ## [0.4.1] - 2026-12-08
 
 ### Fixed
