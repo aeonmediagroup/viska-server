@@ -4,9 +4,11 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 try:
     import tomllib
@@ -24,9 +26,28 @@ def root_path(path: str) -> Path:
 # Default model per proofreading provider; "" in config means "use this".
 OLLAMA_CLOUD_MODEL = "kimi-k3"
 OLLAMA_LOCAL_MODEL = "gemma4"
+OPENROUTER_MODEL = "moonshotai/kimi-k3"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# A provider slug or endpoint tag on OpenRouter, such as "river" or "nebius/fp4".
+_OPENROUTER_PROVIDER = re.compile(r"[a-z0-9._/-]{1,80}")
+PROOFREAD_PROVIDERS = ("ollama_cloud", "ollama_local", "openai_compatible", "openrouter")
 # Earlier Ollama Cloud defaults. A config that names one of these explicitly was most
 # likely written by an old installer, so it follows the new default.
 LEGACY_OLLAMA_CLOUD_MODELS = ("deepseek-v4.1-flash:1017", "deepseek-v4.1-flash")
+
+def uses_openrouter(proofread: dict[str, Any]) -> bool:
+    """True when proofreading goes through OpenRouter, by provider or by base_url."""
+    if proofread["provider"] == "openrouter":
+        return True
+    host = (urlparse(str(proofread["base_url"])).hostname or "").lower()
+    return proofread["provider"] == "openai_compatible" and (host == "openrouter.ai" or host.endswith(".openrouter.ai"))
+
+
+def proofread_model(proofread: dict[str, Any]) -> str:
+    """The model in use: the configured one, else the provider's default."""
+    defaults = {"ollama_cloud": OLLAMA_CLOUD_MODEL, "ollama_local": OLLAMA_LOCAL_MODEL, "openrouter": OPENROUTER_MODEL}
+    return str(proofread["model"] or defaults.get(proofread["provider"], ""))
+
 
 CONFIG = "/etc/viska-server/config.toml"
 SECRETS = "/etc/viska-server/secrets.env"
@@ -43,11 +64,12 @@ class Settings:
     token: str = ""
     ollama_api_key: str = ""
     openai_api_key: str = ""
+    openrouter_api_key: str = ""
     server: dict[str, Any] = field(default_factory=lambda: {"host": "127.0.0.1", "port": 8765, "public_url": "", "max_sessions": 4, "progressive": True})
     languages: dict[str, str] = field(default_factory=lambda: {"sv": "kb-whisper-medium-ct2", "en": "whisper-medium-en-ct2", "auto": ""})
     memory: dict[str, Any] = field(default_factory=lambda: {"home_model": "kb-whisper-medium-ct2", "gpu_budget_mb": 1500, "keep_home_on_gpu": True, "reserve_mb": 512, "unload_after_minutes": 30, "return_home_after_minutes": 10, "max_parked_models": 1})
     device_config: dict[str, Any] = field(default_factory=lambda: {"device": "auto", "compute_type": "auto", "gpu_index": 0})
-    proofread: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "provider": "ollama_cloud", "model": "", "base_url": "", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0, "allow_client_prompt": True, "max_prompt_chars": 16000, "local_vram_mb": 0})
+    proofread: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "provider": "ollama_cloud", "model": "", "base_url": "", "openrouter_provider": "", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0, "allow_client_prompt": True, "max_prompt_chars": 16000, "local_vram_mb": 0})
     limits: dict[str, Any] = field(default_factory=lambda: {"max_audio_seconds": 600, "idle_timeout_seconds": 30, "max_upload_mb": 64, "auth_failures_per_minute": 10})
     meetings: dict[str, Any] = field(default_factory=lambda: {"enabled": True, "max_seconds": 14400, "max_upload_mb": 1024, "max_jobs": 2})
     updates: dict[str, Any] = field(default_factory=lambda: {"mode": "auto", "window": "03:00-05:00", "manifest_url": "https://getviska.app/server/manifest.json"})
@@ -127,8 +149,10 @@ class Settings:
         values["lan"] = _load_lan(lan_supplied, values["server"]["port"])
         if values["device_config"]["device"] not in ("auto", "cuda", "rocm", "cpu") or values["device_config"]["compute_type"] not in ("auto", "int8_float16", "float16", "int8", "float32"):
             raise ConfigError("invalid device or compute type")
-        if values["proofread"]["provider"] not in ("ollama_cloud", "ollama_local", "openai_compatible"):
+        if values["proofread"]["provider"] not in PROOFREAD_PROVIDERS:
             raise ConfigError("invalid proofreading provider")
+        if values["proofread"]["openrouter_provider"] and not _OPENROUTER_PROVIDER.fullmatch(values["proofread"]["openrouter_provider"]):
+            raise ConfigError("proofread.openrouter_provider must be an OpenRouter provider slug such as river or nebius/fp4 (lowercase letters, digits and . _ / -, at most 80 characters)")
         if values["proofread"]["provider"] == "ollama_cloud" and values["proofread"]["model"] in LEGACY_OLLAMA_CLOUD_MODELS:
             # Applied in memory only; the file on disk is left as it is.
             values["proofread"] = values["proofread"] | {"model": OLLAMA_CLOUD_MODEL}
@@ -154,7 +178,7 @@ class Settings:
         token = secrets.get("VISKA_SERVER_TOKEN", "")
         if len(token) < 32:
             raise ConfigError("VISKA_SERVER_TOKEN requires at least 32 characters")
-        return cls(token=token, ollama_api_key=secrets.get("OLLAMA_API_KEY", ""), openai_api_key=secrets.get("OPENAI_COMPAT_API_KEY", ""), **values)
+        return cls(token=token, ollama_api_key=secrets.get("OLLAMA_API_KEY", ""), openai_api_key=secrets.get("OPENAI_COMPAT_API_KEY", ""), openrouter_api_key=secrets.get("OPENROUTER_API_KEY", ""), **values)
 
 
 _LAN_ADDRESS_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))

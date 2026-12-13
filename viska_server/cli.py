@@ -246,6 +246,8 @@ def _duration(seconds: object) -> str:
     return f"{secs} s"
 
 
+# `keys set NAME` -> variable in secrets.env.
+KEY_NAMES = {"ollama": "OLLAMA_API_KEY", "openai": "OPENAI_COMPAT_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 _MODEL_STATES = {"gpu": "on the GPU", "ram": "parked in RAM", "disk": "installed, not loaded", "loading": "loading", "failed": "failed to load (see the journal)", "missing": "not installed"}
 _PROOF_REASONS = {
     "disabled": "turned off in config.toml ([proofread] enabled)",
@@ -290,12 +292,15 @@ def format_status(data: dict[str, Any]) -> str:
     for lang, row in data["languages"].items():
         lines.append(f"  {lang} -> {row['model'] or 'no model'}{'' if row['installed'] else ' (not installed)'}")
     proof = data["proofread"]
-    state = "available" if proof["available"] else "unavailable: " + _PROOF_REASONS.get(proof["reason"], str(proof["reason"]))
+    reason = _PROOF_REASONS.get(proof["reason"], str(proof["reason"]))
+    if proof["reason"] == "no_api_key" and proof["provider"] == "openrouter":
+        reason = reason.replace("keys set ollama", "keys set openrouter")
+    state = "available" if proof["available"] else "unavailable: " + reason
     limits = data["limits"]
     lines += [
         "",
         "Proofreading",
-        f"  {proof['provider']} / {proof['model'] or 'default model'}: {state}",
+        f"  {proof['provider']} / {proof['model'] or 'default model'}{' via ' + proof['openrouter_provider'] if proof.get('openrouter_provider') else ''}: {state}",
         f"  Time limit: {proof['timeout_seconds']} s plus 1 s per 60 characters, at most {proof['max_timeout_seconds']} s",
         "",
         "Limits",
@@ -539,9 +544,9 @@ def main(argv: list[str] | None = None) -> int:
             tls_renew(confirmed=args.yes, restart=not args.no_restart)
             if not args.yes:
                 return 1
-        elif command == "keys" and action == "set" and len(arguments) == 1 and arguments[0] in ("ollama", "openai"):
+        elif command == "keys" and action == "set" and len(arguments) == 1 and arguments[0] in KEY_NAMES:
             root_required()
-            secret_set("OLLAMA_API_KEY" if arguments[0] == "ollama" else "OPENAI_COMPAT_API_KEY", getpass.getpass("API key: "))
+            secret_set(KEY_NAMES[arguments[0]], getpass.getpass("API key: "))
         elif command == "update":
             root_required()
             if args.check:

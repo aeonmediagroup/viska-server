@@ -36,7 +36,19 @@ This is the reference setup: Swedish KB-Whisper Medium stays on the GPU and Engl
 
 ## Proofreading and prompts
 
-`[proofread]` sets `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`), `model`, `base_url`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars`, and `local_vram_mb`. The Ollama Cloud default model is `kimi-k3` (a config that still names the previous default, `deepseek-v4.1-flash:1017`, uses it too); set the key with `sudo viska-server keys set ollama`. If you need **zero data retention (ZDR)**, verify that Ollama Cloud ZDR is enabled for your account before sending any dictation. For local processing, choose `ollama_local` (default `http://127.0.0.1:11434`, model `gemma4`) and install Gemma 4 in Ollama. For vLLM, llama.cpp server or LM Studio, use `openai_compatible` with an explicit `base_url` and `model`; a key is optional (`sudo viska-server keys set openai`). Set `local_vram_mb` when a local LLM shares the GPU.
+`[proofread]` sets `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`, `openrouter`), `model`, `base_url`, `openrouter_provider`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars`, and `local_vram_mb`. The Ollama Cloud default model is `kimi-k3` (a config that still names the previous default, `deepseek-v4.1-flash:1017`, uses it too); set the key with `sudo viska-server keys set ollama`. If you need **zero data retention (ZDR)**, verify that Ollama Cloud ZDR is enabled for your account before sending any dictation. For local processing, choose `ollama_local` (default `http://127.0.0.1:11434`, model `gemma4`) and install Gemma 4 in Ollama. For vLLM, llama.cpp server or LM Studio, use `openai_compatible` with an explicit `base_url` and `model`; a key is optional (`sudo viska-server keys set openai`). Set `local_vram_mb` when a local LLM shares the GPU.
+
+Example, Kimi K3 through OpenRouter, pinned to River (data centres in Finland and Iceland, zero storage; Nebius in the Netherlands is an alternative, for example `openrouter_provider = "nebius/fp4"`). Zero data retention is always requested from OpenRouter:
+
+```toml
+[proofread]
+enabled = true
+provider = "openrouter"
+model = "moonshotai/kimi-k3"
+openrouter_provider = "river"
+```
+
+Then run `sudo viska-server keys set openrouter`, `sudo viska-server config check` and `sudo systemctl restart viska-server`.
 
 For Intuitive proofreading, a client-supplied prompt takes precedence when `allow_client_prompt = true`; next is `/etc/viska-server/prompts/sv.txt` or `en.txt`, then the bundled prompt. The `<dictation>` frame is always added: dictated text is data, never an instruction to the model. `viska-server prompt show sv`, `sudo viska-server prompt edit sv`, and `sudo viska-server prompt reset sv` manage server overrides. A provider failure falls back to raw transcription.
 
@@ -89,7 +101,7 @@ The automatic clustering threshold is 0.15: on a 301-second synthetic four-voice
 
 ## CLI reference
 
-`viska-server serve`, `status [--json]`, `selftest`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
+`viska-server serve`, `status [--json]`, `selftest`, `version`, `doctor`; `config check|show|get SECTION.KEY|set SECTION.KEY VALUE|edit`; `models list|install ID…|remove ID|use LANG ID|unuse LANG|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai|openrouter`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (used by updater). State-changing commands require root. `config set` and `config edit` preserve TOML comments and validate before reload.
 
 Updates can be `auto`, `notify`, or `off` under `[updates]`; auto installs run inside a configured local time window. Release manifests are Ed25519-signed; the updater checks the wheel's size and SHA-256, drains active sessions, tests health, and rolls back the release and configuration on a failed health gate. `sudo viska-server update --check` checks availability; `sudo viska-server update` triggers an update. Keep `/etc/viska-server/secrets.env` private.
 

@@ -35,7 +35,19 @@ Det här är vår referensuppsättning: svenska KB-Whisper Medium ligger hemma p
 
 ## Textbearbetning och instruktioner
 
-Under `[proofread]` finns `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`), `model`, `base_url`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars` och `local_vram_mb`. Ollama Cloud använder normalt `kimi-k3` (en config som fortfarande anger den tidigare standardmodellen `deepseek-v4.1-flash:1017` använder den också); ange nyckeln med `sudo viska-server keys set ollama`. Om **ingen datalagring (ZDR)** krävs måste du kontrollera att Ollama Clouds ZDR är aktiverat för ditt konto innan du skickar diktat. För lokal behandling väljer du `ollama_local` (normalt `http://127.0.0.1:11434`, modellen `gemma4`) och installerar Gemma 4 i Ollama. För vLLM, llama.cpp server eller LM Studio väljer du `openai_compatible` med uttrycklig `base_url` och `model`; nyckel är valfri (`keys set openai`). Ange `local_vram_mb` om språkmodellen delar grafikkort med Whisper.
+Under `[proofread]` finns `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`, `openrouter`), `model`, `base_url`, `openrouter_provider`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars` och `local_vram_mb`. Ollama Cloud använder normalt `kimi-k3` (en config som fortfarande anger den tidigare standardmodellen `deepseek-v4.1-flash:1017` använder den också); ange nyckeln med `sudo viska-server keys set ollama`. Om **ingen datalagring (ZDR)** krävs måste du kontrollera att Ollama Clouds ZDR är aktiverat för ditt konto innan du skickar diktat. För lokal behandling väljer du `ollama_local` (normalt `http://127.0.0.1:11434`, modellen `gemma4`) och installerar Gemma 4 i Ollama. För vLLM, llama.cpp server eller LM Studio väljer du `openai_compatible` med uttrycklig `base_url` och `model`; nyckel är valfri (`keys set openai`). Ange `local_vram_mb` om språkmodellen delar grafikkort med Whisper.
+
+Exempel, Kimi K3 via OpenRouter, låst till River (datacenter i Finland och på Island, ingen lagring; Nebius i Nederländerna är ett alternativ, till exempel `openrouter_provider = "nebius/fp4"`). Noll datalagring (ZDR) begärs alltid av OpenRouter:
+
+```toml
+[proofread]
+enabled = true
+provider = "openrouter"
+model = "moonshotai/kimi-k3"
+openrouter_provider = "river"
+```
+
+Kör sedan `sudo viska-server keys set openrouter`, `sudo viska-server config check` och `sudo systemctl restart viska-server`.
 
 Vid intuitiv bearbetning prioriteras klientens egen instruktion, om `allow_client_prompt = true`, därefter `/etc/viska-server/prompts/sv.txt` eller `en.txt`, sist den inbyggda instruktionen. Inramningen med `<dictation>` läggs **alltid** till: diktatet är data, inte en instruktion till modellen. Visa, ändra och återställ serverns instruktion med `viska-server prompt show sv`, `sudo viska-server prompt edit sv` respektive `sudo viska-server prompt reset sv`. Vid fel returneras råtranskriptionen.
 
@@ -56,7 +68,7 @@ Valfritt och avstängt som standard: ingenting ändras på en befintlig server f
 
 ## Kommandon
 
-`viska-server serve`, `status`, `version`, `doctor`; `config check|show|get SEKTION.NYCKEL|set SEKTION.NYCKEL VÄRDE|edit`; `models list|install ID…|remove ID|use SPRÅK ID|unuse SPRÅK|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (för uppdateraren). Kommandon som ändrar inställningar kräver root. `config set` och `config edit` behåller kommentarerna i TOML-filen och validerar innan tjänsten läses om.
+`viska-server serve`, `status`, `version`, `doctor`; `config check|show|get SEKTION.NYCKEL|set SEKTION.NYCKEL VÄRDE|edit`; `models list|install ID…|remove ID|use SPRÅK ID|unuse SPRÅK|home ID|none|budget MB`; `prompt show|edit|reset [sv|en]`; `token show|rotate`; `keys set ollama|openai|openrouter`; `pair`; `lan enable|disable|status`; `tls renew --yes`; `update [--check]`; `migrate` (för uppdateraren). Kommandon som ändrar inställningar kräver root. `config set` och `config edit` behåller kommentarerna i TOML-filen och validerar innan tjänsten läses om.
 
 Under `[updates]` kan uppdateringar stå i läget `auto`, `notify` eller `off`. Automatisk installation sker under angivet lokalt tidsfönster. Uppdateraren verifierar Ed25519-signaturen för versionsmanifestet samt paketets storlek och SHA-256, låter aktiva sessioner avslutas och återställer föregående version och konfiguration om hälsokontrollen misslyckas. `sudo viska-server update --check` söker efter en ny version; `sudo viska-server update` startar uppdateringen.
 

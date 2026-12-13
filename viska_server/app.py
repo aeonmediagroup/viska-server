@@ -28,7 +28,7 @@ from starlette.websockets import WebSocketDisconnect
 from . import __version__
 from .asr import SAMPLE_RATE, pcm16_to_float32, resolve_device
 from .catalog import catalog, installed
-from .config import STATE, Settings, root_path
+from .config import STATE, Settings, proofread_model, root_path, uses_openrouter
 from .control import Control
 from .diarize import assign_speakers, merge_consecutive, to_text
 from .diarize import diarize as run_diarize
@@ -112,7 +112,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     stats = Stats()
 
     def proof_status() -> dict[str, Any]:
-        reason = None if available else "disabled" if not current.proofread["enabled"] else "no_api_key" if current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key else "unreachable"
+        reason = None if available else "disabled" if not current.proofread["enabled"] else "no_api_key" if (current.proofread["provider"] == "ollama_cloud" and not current.ollama_api_key) or (current.proofread["provider"] == "openrouter" and not (current.openrouter_api_key or current.openai_api_key)) else "unreachable"
         return {"available": available, "reason": reason}
 
     control = Control(schedule, stats, proof_status)
@@ -344,6 +344,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         result = {"status": "ok", "app": "viska", "product": "viska-server", "version": __version__, "model": current.model_for(None), "device": device, "compute_type": ("int8" if device == "cpu" else "int8_float16") if current.compute_type == "auto" else current.compute_type, "ready": any(installed(v) for v in current.languages.values() if v), "proofread": available, "max_audio_seconds": current.max_audio_seconds, "max_prompt_chars": current.proofread["max_prompt_chars"], "features": (["client_prompt"] if current.proofread["allow_client_prompt"] else []) + (["progressive"] if current.server["progressive"] else []) + (["opus"] if shutil.which("ffmpeg") else []) + (["meetings", "diarize"] if meetings_available() else [])}
         if not available:
             result["proofread_reason"] = proof_status()["reason"]
+        if uses_openrouter(current.proofread):
+            # Provider, model and the fixed OpenRouter provider; never a key.
+            result["proofread_provider"] = {"provider": current.proofread["provider"], "model": proofread_model(current.proofread), "openrouter_provider": current.proofread["openrouter_provider"]}
         return result
 
     @app.get("/v1/models")

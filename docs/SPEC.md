@@ -53,7 +53,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - `scheduler.py`: GPU scheduler and residency (§6)
   - `asr.py`: faster-whisper engine wrapper
   - `progressive.py`
-  - `proofread/`: `base.py`, `ollama.py` (cloud and local), `openai_compat.py`
+  - `proofread/`: `base.py`, `ollama.py` (cloud and local), `openai_compat.py` (OpenAI-compatible and OpenRouter)
   - `prompts.py`
   - `textclean.py`
   - `control.py`: control socket
@@ -72,6 +72,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
+  - `proofread_provider` (`{"provider","model","openrouter_provider"}`) is added only when proofreading uses OpenRouter; it never contains a key.
   - Nothing else is exposed: no session counts, no paths.
 - **`GET /v1/models`** (auth): the same shape as the desktop host, plus `state` per model
   (`gpu`, `cpu_parked`, `loading`, `unloaded`, `failed`) and a top-level `home`.
@@ -167,9 +168,10 @@ gpu_index = 0
 
 [proofread]
 enabled = true
-provider = "ollama_cloud"    # ollama_cloud | ollama_local | openai_compatible
-model = ""                   # "" = provider default (ollama_cloud: kimi-k3, ollama_local: gemma4)
-base_url = ""                # ollama_local default http://127.0.0.1:11434; required for openai_compatible
+provider = "ollama_cloud"    # ollama_cloud | ollama_local | openai_compatible | openrouter
+model = ""                   # "" = provider default (ollama_cloud: kimi-k3, ollama_local: gemma4, openrouter: moonshotai/kimi-k3)
+base_url = ""                # ollama_local default http://127.0.0.1:11434; required for openai_compatible; openrouter default https://openrouter.ai/api/v1
+openrouter_provider = ""     # openrouter (or openai_compatible on openrouter.ai) only: "" = any ZDR provider, else a slug or endpoint tag such as river or nebius/fp4
 timeout_seconds = 8.0
 max_timeout_seconds = 120.0
 allow_client_prompt = true
@@ -297,7 +299,23 @@ Progressive transcription is granted only when `[server] progressive = true` and
   - `base_url` + `/v1/chat/completions`, optional `Authorization: Bearer $OPENAI_COMPAT_API_KEY`
   - `temperature=0`; the model is required
   - when `base_url` points at `openrouter.ai`, the body also carries `"provider": {"zdr": true}`, so OpenRouter only uses zero-data-retention providers
+  - when `openrouter_provider` is set, the provider object becomes `{"zdr": true, "only": ["<slug>"], "allow_fallbacks": false}`
   - for vLLM, llama.cpp server, LM Studio and the like
+- **`openrouter`:**
+  - the OpenAI-compatible class with `base_url` default `https://openrouter.ai/api/v1` (`/chat/completions`; a `base_url` that already ends in `/v1` gets no second `/v1`) and default model `moonshotai/kimi-k3`
+  - key: `OPENROUTER_API_KEY`, falling back to `OPENAI_COMPAT_API_KEY`; without either, the proofreading reason is `no_api_key` (`sudo viska-server keys set openrouter`)
+  - the body always carries `"provider": {"zdr": true}`; with `openrouter_provider` (lowercase `[a-z0-9._/-]`, at most 80 characters, otherwise `config check` fails) it is `{"zdr": true, "only": ["<slug>"], "allow_fallbacks": false}`
+  - OpenRouter answering 404 or 400 "No endpoints found matching your data policy" means it has no ZDR endpoint for the model at that provider: the server logs `proofread_no_zdr_endpoint` (no key, no text) and the dictation falls back to the raw transcript with `proofread_failed`
+  - `/health` adds `proofread_provider` (`provider`, `model`, `openrouter_provider`) when OpenRouter is in use, and `status` shows `openrouter / <model> via <slug>`; no key is ever shown
+  - example, Kimi K3 pinned to River (data centres in Finland and Iceland, zero storage; Nebius in the Netherlands is an alternative):
+    ```toml
+    [proofread]
+    enabled = true
+    provider = "openrouter"
+    model = "moonshotai/kimi-k3"
+    openrouter_provider = "river"
+    ```
+    then `sudo viska-server keys set openrouter`, `sudo viska-server config check`, `sudo systemctl restart viska-server`
 - **Messages:** system = prompt (§4 priority) + `\n\n` + frame; user = `wrap_dictation(text)`. Output passes through `unwrap_dictation` and strip. An empty output → `proofread_failed`. When the bundled prompt was used (`prompt_source` `default`), leftover hesitation dots (`...`, `…`) in the output are tidied into a period or removed; a server or client prompt is never post-processed.
 - **Warnings** as in the protocol: `proofread_failed`, `proofread_timeout`, `proofread_unavailable`.
 
@@ -350,7 +368,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 | `lan enable` / `lan disable` | create the certificate and set `[server.lan] enabled`, then restart the service (`--no-restart` skips the restart; the installer uses it); the certificate is kept on `disable`; needs root |
 | `lan status` | enabled or not, the address that goes in the link, the port, the pin, and whether the listener answers with TLS and a matching certificate; needs root |
 | `tls renew --yes` | new key and certificate, then restart; every local-network pairing must be redone. Without `--yes` it only prints this warning and exits 1 |
-| `keys set ollama\|openai` | reads the key from stdin without echo, writes secrets.env, reloads |
+| `keys set ollama\|openai\|openrouter` | reads the key from stdin without echo, writes secrets.env, reloads |
 | `update` | `systemctl start viska-server-update.service`, then follows the journal |
 | `update --check` | asks the updater for the available version without installing |
 | `doctor` | checks: OS, systemd, driver and `nvidia-smi`, CUDA libraries importable, `ctranslate2.get_cuda_device_count()`, ROCm devices, config validity, mapped models installed, port listening, `/health`, Tailscale/Caddy status, disk space in `/var/lib`, clock sync; with the local network on also: the listener answers with TLS, the certificate is readable and matches its key, the served certificate matches `host.crt`, and a warning when any adapter has a public IPv4 address |

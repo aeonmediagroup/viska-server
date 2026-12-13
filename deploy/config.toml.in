@@ -50,12 +50,16 @@ gpu_index = 0
 [proofread]
 # Whether to run proofreading.
 enabled = true
-# Provider: ollama_cloud, ollama_local, openai_compatible.
+# Provider: ollama_cloud, ollama_local, openai_compatible, openrouter.
+# For OpenRouter (default model moonshotai/kimi-k3, zero data retention always on), set the key with
+# `sudo viska-server keys set openrouter` and set provider = "openrouter" below.
 provider = "ollama_cloud"
 # Provider default model when empty.
 model = ""
-# Local or OpenAI-compatible endpoint URL.
+# Local or OpenAI-compatible endpoint URL (OpenRouter default: https://openrouter.ai/api/v1).
 base_url = ""
+# OpenRouter only: pin one provider, by slug or endpoint tag (river, or nebius/fp4). Empty = any ZDR provider.
+# openrouter_provider = "river"
 # Base proofreading timeout in seconds; longer dictations add one second per 60 characters.
 timeout_seconds = 8.0
 # Maximum proofreading timeout in seconds.
