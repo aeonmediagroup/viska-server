@@ -5,7 +5,8 @@ All notable changes to Viska Server are documented here. This project follows [K
 ## [Unreleased]
 
 ### Added
-- **OpenRouter as a proofreading provider, with an optional fixed provider such as River (Finland and Iceland); zero data retention always applies.** Set `[proofread] provider = "openrouter"` (default model `moonshotai/kimi-k3`, default `base_url` `https://openrouter.ai/api/v1`), pin a provider with `openrouter_provider = "river"` (or an endpoint tag such as `nebius/fp4`), and store the key with `sudo viska-server keys set openrouter` (`OPENROUTER_API_KEY`, with `OPENAI_COMPAT_API_KEY` as a fallback). When OpenRouter has no zero-data-retention endpoint for the model at the chosen provider, the server logs a clear warning and uses the raw transcript. `viska-server status` and `/health` show the provider, the model and the fixed provider, never a key.
+- **OpenRouter as a proofreading provider, with an optional fixed provider such as River (Finland and Iceland); zero data retention always applies.
+- OpenRouter requests switch reasoning off, so proofreading answers quickly and is not cut off.** Set `[proofread] provider = "openrouter"` (default model `moonshotai/kimi-k3`, default `base_url` `https://openrouter.ai/api/v1`), pin a provider with `openrouter_provider = "river"` (or an endpoint tag such as `nebius/fp4`), and store the key with `sudo viska-server keys set openrouter` (`OPENROUTER_API_KEY`, with `OPENAI_COMPAT_API_KEY` as a fallback). When OpenRouter has no zero-data-retention endpoint for the model at the chosen provider, the server logs a clear warning and uses the raw transcript. `viska-server status` and `/health` show the provider, the model and the fixed provider, never a key.
 - `openai_compatible` with an `openrouter.ai` `base_url` honours `openrouter_provider` too, and a `base_url` that already ends in `/v1` no longer gets a second `/v1`.
 
 ## [0.4.3] - 2026-12-13

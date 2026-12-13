@@ -264,3 +264,47 @@ def test_health_reports_a_missing_openrouter_key():
 
 def test_health_is_unchanged_for_other_providers():
     assert "proofread_provider" not in health(Settings(token=TOKEN))
+
+
+# ---- reasoning off -------------------------------------------------------------------------
+
+def _ok(body_log):
+    def handler(request):
+        body_log.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Fixed."}}]})
+    return handler
+
+
+def test_openrouter_switches_reasoning_off():
+    from viska_server.proofread.openai_compat import OpenAICompatibleProvider
+    provider = OpenAICompatibleProvider("moonshotai/kimi-k3", 8.0, "k", "https://openrouter.ai/api/v1", openrouter=True)
+    seen: list[dict] = []
+    mock(provider, _ok(seen))
+    provider.request([{"role": "user", "content": "hej"}])
+    assert seen[0]["reasoning"] == {"enabled": False}
+
+
+def test_mandatory_reasoning_is_retried_once_with_low_effort():
+    from viska_server.proofread.openai_compat import OpenAICompatibleProvider
+    provider = OpenAICompatibleProvider("x/y", 8.0, "k", "https://openrouter.ai/api/v1", openrouter=True)
+    seen: list[dict] = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        if body["reasoning"] == {"enabled": False}:
+            return httpx.Response(400, json={"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled."}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Fixed."}}]})
+
+    mock(provider, handler)
+    assert provider.request([{"role": "user", "content": "hej"}]) == "Fixed."
+    assert [b["reasoning"] for b in seen] == [{"enabled": False}, {"effort": "low", "exclude": True}]
+
+
+def test_plain_openai_compatible_server_gets_no_reasoning_field():
+    from viska_server.proofread.openai_compat import OpenAICompatibleProvider
+    provider = OpenAICompatibleProvider("local", 8.0, "", "http://127.0.0.1:8000")
+    seen: list[dict] = []
+    mock(provider, _ok(seen))
+    provider.request([{"role": "user", "content": "hej"}])
+    assert "reasoning" not in seen[0]
