@@ -1,13 +1,14 @@
 """Ollama Cloud and local Ollama chat provider."""
 from __future__ import annotations
 
+from ..config import OLLAMA_CLOUD_MODEL, OLLAMA_LOCAL_MODEL
 from .base import ProofreadFailed, Provider
 
 
 class OllamaProvider(Provider):
     def __init__(self, cloud: bool, model: str, timeout: float, key: str = "", base_url: str = "") -> None:
         self.cloud = cloud
-        super().__init__(model or ("deepseek-v4.1-flash:1017" if cloud else "gemma4"), timeout, key, base_url or ("https://ollama.com" if cloud else "http://127.0.0.1:11434"))
+        super().__init__(model or (OLLAMA_CLOUD_MODEL if cloud else OLLAMA_LOCAL_MODEL), timeout, key, base_url or ("https://ollama.com" if cloud else "http://127.0.0.1:11434"))
 
     def probe(self) -> bool:
         if self.cloud:

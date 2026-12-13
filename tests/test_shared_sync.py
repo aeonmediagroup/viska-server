@@ -20,7 +20,7 @@ def test_vendor_hashes():
 
 
 def test_desktop_contract():
-    if not DESKTOP.is_dir():
+    if not (DESKTOP / "src/viska").is_dir():  # a sibling "desktop" folder without the sources does not count
         return
     for name in ("sv", "en"):
         assert (DESKTOP / f"src/viska/core/proofread/prompts/{name}.json").read_bytes() == (VENDOR / f"prompts/{name}.json").read_bytes(), "run scripts/sync-shared.sh"

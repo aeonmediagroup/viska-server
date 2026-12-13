@@ -16,7 +16,7 @@ import numpy as np
 from . import __version__
 from .asr import SAMPLE_RATE, resolve_device
 from .catalog import catalog, installed
-from .config import RUN, Settings, root_path
+from .config import OLLAMA_CLOUD_MODEL, OLLAMA_LOCAL_MODEL, RUN, Settings, root_path
 from .scheduler import NotReady
 
 
@@ -67,7 +67,7 @@ class Control:
         languages["auto"] = {"model": settings.model_for(None), "installed": installed(settings.model_for(None)) if settings.model_for(None) else False}
         languages["other"] = dict(languages["auto"])
         proof = self.proof_status() if self.proof_status else {"available": False, "reason": "unreachable"}
-        proof.update({"provider": settings.proofread["provider"], "model": settings.proofread["model"] or {"ollama_cloud": "deepseek-v4.1-flash:1017", "ollama_local": "gemma4"}.get(settings.proofread["provider"], ""), "timeout_seconds": settings.proofread["timeout_seconds"], "max_timeout_seconds": settings.proofread["max_timeout_seconds"]})
+        proof.update({"provider": settings.proofread["provider"], "model": settings.proofread["model"] or {"ollama_cloud": OLLAMA_CLOUD_MODEL, "ollama_local": OLLAMA_LOCAL_MODEL}.get(settings.proofread["provider"], ""), "timeout_seconds": settings.proofread["timeout_seconds"], "max_timeout_seconds": settings.proofread["max_timeout_seconds"]})
         updates: dict[str, Any] = {"mode": settings.updates["mode"], "last_check": None, "result": None}
         try:
             state = json.loads(root_path("/var/lib/viska-server/updater-status.json").read_text())

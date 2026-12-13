@@ -168,7 +168,7 @@ gpu_index = 0
 [proofread]
 enabled = true
 provider = "ollama_cloud"    # ollama_cloud | ollama_local | openai_compatible
-model = ""                   # "" = provider default (ollama_cloud: deepseek-v4.1-flash:1017, ollama_local: gemma4)
+model = ""                   # "" = provider default (ollama_cloud: kimi-k3, ollama_local: gemma4)
 base_url = ""                # ollama_local default http://127.0.0.1:11434; required for openai_compatible
 timeout_seconds = 8.0
 max_timeout_seconds = 120.0
@@ -291,13 +291,14 @@ Progressive transcription is granted only when `[server] progressive = true` and
 - **`ollama_cloud`:**
   - `POST https://ollama.com/api/chat`, `Authorization: Bearer $OLLAMA_API_KEY`
   - `think:false`, `stream:false`, `options.temperature=0`
-  - default model `deepseek-v4.1-flash:1017`
+  - default model `kimi-k3` (a config that names the earlier default, `deepseek-v4.1-flash:1017` or `deepseek-v4.1-flash`, with `ollama_cloud` also uses `kimi-k3`; the file is not rewritten)
 - **`ollama_local`:** `base_url` (default `http://127.0.0.1:11434`) `/api/chat`, same body, default model `gemma4`.
 - **`openai_compatible`:**
   - `base_url` + `/v1/chat/completions`, optional `Authorization: Bearer $OPENAI_COMPAT_API_KEY`
   - `temperature=0`; the model is required
+  - when `base_url` points at `openrouter.ai`, the body also carries `"provider": {"zdr": true}`, so OpenRouter only uses zero-data-retention providers
   - for vLLM, llama.cpp server, LM Studio and the like
-- **Messages:** system = prompt (§4 priority) + `\n\n` + frame; user = `wrap_dictation(text)`. Output passes through `unwrap_dictation` and strip. An empty output → `proofread_failed`.
+- **Messages:** system = prompt (§4 priority) + `\n\n` + frame; user = `wrap_dictation(text)`. Output passes through `unwrap_dictation` and strip. An empty output → `proofread_failed`. When the bundled prompt was used (`prompt_source` `default`), leftover hesitation dots (`...`, `…`) in the output are tidied into a period or removed; a server or client prompt is never post-processed.
 - **Warnings** as in the protocol: `proofread_failed`, `proofread_timeout`, `proofread_unavailable`.
 
 ## 9. Control socket, watchdog, stats

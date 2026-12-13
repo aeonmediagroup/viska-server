@@ -1,9 +1,32 @@
 """Blocking HTTP provider interface; calls belong to the IO executor."""
 from __future__ import annotations
 
+import re
+
 import httpx
 
 from ..prompts import prompt, unwrap_dictation, wrap_dictation
+
+# Three dots after a word (not after "/" as in a path) and before a space or the end.
+_ELLIPSIS = re.compile(r"(?<=[\w\"”’)])[ \t]*(?:\.{3,}|…)(?=\s|$)")
+# Three dots right after other punctuation add nothing: "Klart?..." is "Klart?".
+_PUNCT_ELLIPSIS = re.compile(r"(?<=[.?!:;,])(?:\.{3,}|…)(?=\s|$)")
+
+
+def tidy_ellipses(text: str) -> str:
+    """Replace hesitation dots a model left in Intuitive output with real punctuation.
+
+    The prompt forbids three dots, but small models still copy them from the
+    recognizer. Before a capital letter or at the end they become a period; before a
+    lowercase word the sentence simply continues. Synced in spirit from Viska Desktop.
+    """
+
+    def fix(match: re.Match[str]) -> str:
+        rest = text[match.end():].lstrip()
+        return "" if rest and not rest[0].isupper() else "."
+
+    text = _PUNCT_ELLIPSIS.sub("", text)
+    return _ELLIPSIS.sub(fix, text)
 
 
 class ProofreadFailed(Exception):
@@ -41,4 +64,6 @@ class Provider:
             raise ProofreadFailed(type(exc).__name__) from exc
         if not cleaned:
             raise ProofreadFailed("empty output")
+        if source == "default":  # only the bundled prompt; a server or client prompt is the owner's wording
+            cleaned = tidy_ellipses(cleaned)
         return cleaned, source

@@ -5,6 +5,9 @@ All notable changes to Viska Server are documented here. This project follows [K
 ## [Unreleased]
 
 ### Changed
+- **Kimi K3 on Ollama Cloud is the new default proofreading model**; a config that names the previous default (DeepSeek V4.1 Flash) uses Kimi K3 too. Only the value read from `config.toml` is mapped; the file is not rewritten, and any other explicit model name is left alone.
+- **The bundled Intuitive prompt is the new one from Viska Desktop** (Swedish and English). When the bundled prompt is used, leftover hesitation dots in the output are tidied; a server or client prompt is never post-processed.
+- **An OpenAI-compatible provider on OpenRouter is only used through zero-data-retention providers** (`"provider": {"zdr": true}` is added to the request when `base_url` points at `openrouter.ai`).
 - **Meeting transcripts label speakers "Person 1", "Person 2"** in the plain-text `text` field, as Viska shows them, instead of "Speaker 1". The structured segments are unchanged.
 
 ## [0.4.2] - 2026-12-12

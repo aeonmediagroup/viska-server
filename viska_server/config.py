@@ -21,6 +21,13 @@ def root_path(path: str) -> Path:
     return Path(root) / path.lstrip("/") if root else Path(path)
 
 
+# Default model per proofreading provider; "" in config means "use this".
+OLLAMA_CLOUD_MODEL = "kimi-k3"
+OLLAMA_LOCAL_MODEL = "gemma4"
+# Earlier Ollama Cloud defaults. A config that names one of these explicitly was most
+# likely written by an old installer, so it follows the new default.
+LEGACY_OLLAMA_CLOUD_MODELS = ("deepseek-v4.1-flash:1017", "deepseek-v4.1-flash")
+
 CONFIG = "/etc/viska-server/config.toml"
 SECRETS = "/etc/viska-server/secrets.env"
 STATE = "/var/lib/viska-server"
@@ -122,6 +129,9 @@ class Settings:
             raise ConfigError("invalid device or compute type")
         if values["proofread"]["provider"] not in ("ollama_cloud", "ollama_local", "openai_compatible"):
             raise ConfigError("invalid proofreading provider")
+        if values["proofread"]["provider"] == "ollama_cloud" and values["proofread"]["model"] in LEGACY_OLLAMA_CLOUD_MODELS:
+            # Applied in memory only; the file on disk is left as it is.
+            values["proofread"] = values["proofread"] | {"model": OLLAMA_CLOUD_MODEL}
         if values["proofread"]["provider"] == "openai_compatible" and (not values["proofread"]["model"] or not values["proofread"]["base_url"]):
             raise ConfigError("openai_compatible requires model and base_url")
         if values["updates"]["mode"] not in ("auto", "notify", "off"):
