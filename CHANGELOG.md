@@ -4,6 +4,8 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-13
+
 ### Changed
 - **Kimi K3 on Ollama Cloud is the new default proofreading model**; a config that names the previous default (DeepSeek V4.1 Flash) uses Kimi K3 too. Only the value read from `config.toml` is mapped; the file is not rewritten, and any other explicit model name is left alone.
 - **The bundled Intuitive prompt is the new one from Viska Desktop** (Swedish and English). When the bundled prompt is used, leftover hesitation dots in the output are tidied; a server or client prompt is never post-processed.
