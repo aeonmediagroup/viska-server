@@ -20,7 +20,7 @@ sv = "@SV@"
 # Catalog model ID for English; empty skips the language.
 en = "@EN@"
 # Model for automatic language detection; empty uses first language.
-auto = ""
+auto = "@AUTO@"
 
 [memory]
 # Preferred resident GPU model; empty disables the home model.
@@ -41,7 +41,7 @@ max_parked_models = 1
 
 [device]
 # Accelerator selection: auto, cuda, rocm, cpu.
-device = "auto"
+device = "@DEVICE@"
 # Compute type: auto chooses int8_float16 on GPU and int8 on CPU.
 compute_type = "auto"
 # GPU index when multiple GPUs are present.

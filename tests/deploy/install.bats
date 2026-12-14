@@ -223,3 +223,74 @@ SH
     [[ "$output" == *'Invalid exposure'* ]]
   done
 }
+
+@test 'model auto=ID is written to the new config and installed' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --model auto=whisper-large-v3-turbo-ct2
+  [ "$status" -eq 0 ]
+  grep -qx 'auto = "whisper-large-v3-turbo-ct2"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+  grep -q '^models install .*whisper-large-v3-turbo-ct2' "$VISKA_CALLS"
+  absent '@[A-Z_]*@' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+}
+
+@test 'without --model auto the auto mapping stays empty' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  grep -qx 'auto = ""' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+}
+
+@test 'cpu flag writes device cpu to a new config' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --cpu
+  [ "$status" -eq 0 ]
+  grep -qx 'device = "cpu"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+  grep -qx 'ACCEL=cpu' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+}
+
+@test 'accel flag writes the chosen device to a new config' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --accel cuda
+  [ "$status" -eq 0 ]
+  grep -qx 'device = "cuda"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+}
+
+@test 'detected accelerator leaves device on auto' {
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  grep -qx 'ACCEL=cuda' "$VISKA_SERVER_ROOT/etc/viska-server/install.env"
+  grep -qx 'device = "auto"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+}
+
+@test 'cpu flag does not rewrite an existing config' {
+  mkdir -p "$VISKA_SERVER_ROOT/etc/viska-server"
+  printf 'schema = 1\n\n[device]\ndevice = "cuda"\n' > "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY" --cpu
+  [ "$status" -eq 0 ]
+  grep -qx 'device = "cuda"' "$VISKA_SERVER_ROOT/etc/viska-server/config.toml"
+}
+
+@test 'help works without root, shows flags and examples, and changes nothing' {
+  printf '#!/bin/sh\nif [ "$1" = -u ]; then printf "1000\\n"; exit; fi; exit 0\n' > "$STUB/id"
+  for flag in --help -h; do
+    run bash "$REPO/deploy/install.sh" "$flag"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'Usage:'* ]]
+    for expected in --cpu --accel --expose --domain --languages --model --home --budget --wheel --manifest-url --ct2-wheel --pubkey-file --uninstall --yes 'Examples:' 'default: 1500' 'tailscale,lan'; do
+      [[ "$output" == *"$expected"* ]]
+    done
+  done
+  [ ! -e "$VISKA_SERVER_ROOT/etc/viska-server" ]
+}
+
+@test 'help is shown before the installation checks' {
+  printf '#!/bin/sh\nif [ "$1" = -u ]; then printf "1000\\n"; exit; fi; exit 0\n' > "$STUB/id"
+  run bash "$REPO/deploy/install.sh" --yes --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Usage:'* ]]
+  [[ "$output" != *'Run as root'* ]]
+}
+
+@test 'health probe is bounded per call' {
+  export CURL_LOG="$BATS_TEST_TMPDIR/curl-calls"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$CURL_LOG"\nprintf "{\\"ready\\":true}"\n' > "$STUB/curl"
+  run bash "$REPO/deploy/install.sh" --yes --wheel "$WHEEL" --pubkey-file "$PUBKEY"
+  [ "$status" -eq 0 ]
+  grep -q -- '--connect-timeout 3 --max-time 5 http://127.0.0.1:8765/health' "$CURL_LOG"
+}

@@ -14,18 +14,66 @@ fail() { printf 'Viska Server: %s\n' "$*" >&2; exit 1; }
 ask() { local reply; printf '%s ' "$1" > /dev/tty; IFS= read -r reply < /dev/tty || :; printf '%s' "$reply"; }
 confirm() { local reply; [ "$YES" = 1 ] && return 0; reply=$(ask "$1 [y/N]"); [[ $reply == [yY]* ]]; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "Missing required command: $1"; }
+usage() {
+    cat <<'HELP'
+Viska Server installer
+
+Usage: sudo bash install.sh [flags]
+       curl -fsSL https://getviska.app/server/install.sh | sudo bash -s -- [flags]
+
+Flags:
+  -h, --help                Show this help and exit (no root needed).
+  --yes                     Do not ask questions; use the defaults below.
+  --cpu                     Install for the CPU only (same as --accel cpu).
+  --accel auto|cuda|rocm|cpu
+                            Accelerator (default: auto-detect). An explicit value is
+                            also written to [device] in a new config.toml. rocm needs
+                            --ct2-wheel.
+  --expose tailscale|caddy|none|lan
+                            How clients reach the server (default: tailscale when it
+                            is installed, otherwise none). Add ",lan" to also open the
+                            local network, for example tailscale,lan. Off by default.
+  --domain DOMAIN           Public host name; implies --expose caddy.
+  --public-port 443|8443|10000
+                            Tailscale HTTPS port (default: 443).
+  --languages sv,en|sv|en|multilingual
+                            Languages to install (default: sv,en).
+  --model sv=ID | en=ID | auto=ID
+                            Catalog model for a language, or for language detection
+                            (auto, default: none). May be repeated.
+  --home ID|none            Model kept on the GPU (default: the first language model).
+  --budget MIB              Soft GPU memory budget in MiB (default: 1500).
+  --wheel PATH              Install this local wheel instead of downloading a release.
+  --manifest-url URL        Signed release manifest (default: https://getviska.app/server/manifest.json).
+  --ct2-wheel PATH|URL      CTranslate2 wheel for ROCm (experimental).
+  --pubkey-file PATH        Release public key to use instead of the built-in one.
+  --uninstall [--purge] [--yes]
+                            Remove the service; see the uninstaller for its options.
+
+The installer downloads the release, Python packages and Whisper models, so it
+needs network access. An existing config.toml and secrets are never overwritten.
+
+Examples:
+  sudo bash install.sh --yes --cpu                      CPU only, no questions
+  sudo bash install.sh --yes --accel cuda               NVIDIA GPU
+  sudo bash install.sh --yes --expose tailscale,lan     Tailscale plus the local network
+  sudo bash install.sh --yes --expose lan               Local network only
+  sudo bash install.sh --domain viska.example.org       Public HTTPS through Caddy
+HELP
+}
 YES=0 LAN=0 EXPOSE='' ACCEL=auto DOMAIN='' PUBLIC_PORT=443 LANGS=sv,en HOME_MODEL='' BUDGET=1500 WHEEL='' CT2_WHEEL='' PUBKEY_FILE=''
 MANIFEST_URL=https://getviska.app/server/manifest.json
-MODEL_SV='' MODEL_EN='' MODEL_AUTO=''
+MODEL_SV='' MODEL_EN='' MODEL_AUTO='' DEVICE=auto
 while (($#)); do
     case $1 in
+        -h|--help) usage; exit 0 ;;
         --yes) YES=1; shift ;;
-        --cpu) ACCEL=cpu; shift ;;
+        --cpu) ACCEL=cpu; DEVICE=cpu; shift ;;
         --expose|--accel|--domain|--public-port|--languages|--model|--home|--budget|--wheel|--manifest-url|--ct2-wheel|--pubkey-file)
             (($# >= 2)) || fail "Missing argument for $1"
             flag=$1 value=$2; shift 2
             case $flag in
-                --expose) EXPOSE=$value; if [[ $value == lan || $value == *,lan ]]; then LAN=1; fi ;; --accel) ACCEL=$value ;; --domain) DOMAIN=$value; EXPOSE=caddy ;;
+                --expose) EXPOSE=$value; if [[ $value == lan || $value == *,lan ]]; then LAN=1; fi ;; --accel) ACCEL=$value; DEVICE=$value ;; --domain) DOMAIN=$value; EXPOSE=caddy ;;
                 --public-port) PUBLIC_PORT=$value ;; --languages) LANGS=$value ;; --home) HOME_MODEL=$value ;;
                 --budget) BUDGET=$value ;; --wheel) WHEEL=$value ;; --manifest-url) MANIFEST_URL=$value ;;
                 --ct2-wheel) CT2_WHEEL=$value ;; --pubkey-file) PUBKEY_FILE=$value ;;
@@ -295,12 +343,12 @@ EOF
     PUBLIC_URL="https://$DOMAIN"
 fi
 if [[ ! -f $ETC/config.toml ]]; then
-    python3 - "$DEPLOY_DIR/config.toml.in" "$ETC/config.toml" "$MODEL_SV" "$MODEL_EN" "$HOME_MODEL" "$BUDGET" "$PUBLIC_URL" "$MANIFEST_URL" <<'PY'
+    python3 - "$DEPLOY_DIR/config.toml.in" "$ETC/config.toml" "$MODEL_SV" "$MODEL_EN" "$MODEL_AUTO" "$HOME_MODEL" "$BUDGET" "$PUBLIC_URL" "$MANIFEST_URL" "$DEVICE" <<'PY'
 from pathlib import Path
 import sys
-source, target, sv, en, home, budget, url, manifest = sys.argv[1:]
+source, target, sv, en, auto, home, budget, url, manifest, device = sys.argv[1:]
 s=Path(source).read_text()
-for k,v in {'SV':sv,'EN':en,'HOME':home,'BUDGET':budget,'PUBLIC_URL':url,'MANIFEST_URL':manifest}.items():
+for k,v in {'SV':sv,'EN':en,'AUTO':auto,'HOME':home,'BUDGET':budget,'PUBLIC_URL':url,'MANIFEST_URL':manifest,'DEVICE':device}.items():
     s=s.replace('@'+k+'@', v.replace('\\','\\\\').replace('"','\\"'))
 Path(target).write_text(s)
 PY
@@ -371,8 +419,10 @@ done
 if ((${#models[@]})); then "$(path /opt/viska-server/bin/viska-server)" models install "${models[@]}"; fi
 systemctl enable --now viska-server.service
 READY=0
-for _ in $(seq 1 300); do
-    if curl -fsS http://127.0.0.1:8765/health 2>/dev/null | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ready") is True else 1)' 2>/dev/null; then READY=1; break; fi
+# Each probe is bounded, and the whole wait ends after 300 seconds however the probes behave.
+HEALTH_DEADLINE=$((SECONDS + 300))
+while ((SECONDS < HEALTH_DEADLINE)); do
+    if curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:8765/health 2>/dev/null | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ready") is True else 1)' 2>/dev/null; then READY=1; break; fi
     if [[ -n $ROOT ]]; then break; fi
     sleep 1
 done
