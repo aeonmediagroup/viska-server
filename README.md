@@ -10,7 +10,7 @@ Use Ubuntu 22.04 or 24.04 (Debian with systemd is also supported), Python 3.10+,
 curl -fsSL https://getviska.app/server/install.sh | sudo bash
 ```
 
-For an audited/offline installation, download the script and its signature, verify it using the published release public key, then run the local script; see `deploy/install.sh --help` for flags. Installed files live in `/opt/viska-server`; configuration and secrets are in `/etc/viska-server`, verified models in `/var/lib/viska-server`. Installation must never overwrite an existing configuration.
+For an audited local run of the installer, download the script and its signature, verify it using the published release public key, then run the local script. The script still downloads packages and models, so it needs network access. See `deploy/install.sh --help` for flags. Installed files live in `/opt/viska-server`; configuration and secrets are in `/etc/viska-server`, verified models in `/var/lib/viska-server`. Installation must never overwrite an existing configuration.
 
 ## Models and GPU budget
 
@@ -36,7 +36,7 @@ This is the reference setup: Swedish KB-Whisper Medium stays on the GPU and Engl
 
 ## Proofreading and prompts
 
-`[proofread]` sets `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`, `openrouter`), `model`, `base_url`, `openrouter_provider`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars`, and `local_vram_mb`. The Ollama Cloud default model is `kimi-k3` (a config that still names the previous default, `deepseek-v4.1-flash:1017`, uses it too); set the key with `sudo viska-server keys set ollama`. If you need **zero data retention (ZDR)**, verify that Ollama Cloud ZDR is enabled for your account before sending any dictation. For local processing, choose `ollama_local` (default `http://127.0.0.1:11434`, model `gemma4`) and install Gemma 4 in Ollama. For vLLM, llama.cpp server or LM Studio, use `openai_compatible` with an explicit `base_url` and `model`; a key is optional (`sudo viska-server keys set openai`). Set `local_vram_mb` when a local LLM shares the GPU.
+`[proofread]` sets `enabled`, `provider` (`ollama_cloud`, `ollama_local`, `openai_compatible`, `openrouter`), `model`, `base_url`, `openrouter_provider`, `timeout_seconds`, `allow_client_prompt`, `max_prompt_chars`, and `local_vram_mb`. The Ollama Cloud default model is `kimi-k3` (a config that still names the previous default, `deepseek-v4.1-flash:1017`, uses it too); set the key with `sudo viska-server keys set ollama`. Ollama states that Ollama Cloud keeps no prompts or answers and does not train on them (zero data retention, see docs.ollama.com/cloud). OpenRouter is always asked for zero-data-retention providers. For local processing, choose `ollama_local` (default `http://127.0.0.1:11434`, model `gemma4`) and install Gemma 4 in Ollama. For vLLM, llama.cpp server or LM Studio, use `openai_compatible` with an explicit `base_url` and `model`; a key is optional (`sudo viska-server keys set openai`). Set `local_vram_mb` when a local LLM shares the GPU.
 
 Example, Kimi K3 through OpenRouter, pinned to River (data centres in Finland and Iceland, zero storage; Nebius in the Netherlands is an alternative, for example `openrouter_provider = "nebius/fp4"`). Zero data retention is always requested from OpenRouter:
 

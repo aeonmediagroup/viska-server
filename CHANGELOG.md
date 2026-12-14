@@ -4,6 +4,17 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+### Fixed
+- `install.sh --model auto=ID` now writes the model to `[languages] auto` in a new `config.toml`, not only installs it.
+- `install.sh --cpu` and `--accel` write the chosen device to `[device]` in a new `config.toml`; a detected accelerator still leaves it on `auto`.
+- The installer's health check bounds each request (`--connect-timeout 3 --max-time 5`) and the whole wait (300 s).
+
+### Added
+- `install.sh --help` and `-h` print the flags, defaults and examples, without needing root.
+
+### Changed
+- README: "audited local run of the installer" (it still downloads packages and models); the Ollama Cloud zero-data-retention note now states Ollama's own position.
+
 ## [0.4.4] - 2026-12-14
 
 ### Added
