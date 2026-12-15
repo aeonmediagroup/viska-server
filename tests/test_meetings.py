@@ -1,8 +1,10 @@
 """Meeting API exercises fake ASR/diarization; never fetch model files."""
 import io
+import os
 import time
 import wave
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -260,11 +262,15 @@ def test_config_meetings(tmp_path, monkeypatch):
         assert client.post("/v1/meetings", headers=HEADERS, content=wav()).status_code == 503
 
 
-@pytest.mark.skipif(not __import__("pathlib").Path("/path/to/builds/diarize-eval/models/installed/pyannote-segmentation-3.0.onnx").exists(), reason="real models not installed")
-def test_real_diarization_smoke():
-    from pathlib import Path
+_DIARIZE_MODELS = os.environ.get("VISKA_DIARIZE_MODELS", "")
 
+
+@pytest.mark.skipif(
+    not _DIARIZE_MODELS or not (Path(_DIARIZE_MODELS) / "pyannote-segmentation-3.0.onnx").exists(),
+    reason="set VISKA_DIARIZE_MODELS to a directory with the real diarization models",
+)
+def test_real_diarization_smoke():
     from viska_server.diarize import diarize
 
     assert diarize(np.zeros(16000, dtype=np.float32), None, threads=2,
-                   models_dir=Path("/path/to/builds/diarize-eval/models/installed")) == []
+                   models_dir=Path(_DIARIZE_MODELS)) == []

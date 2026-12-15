@@ -3,14 +3,11 @@
 Viska Server is a standalone Ubuntu/Debian systemd service. It hosts Whisper speech-to-text
 (faster-whisper on CTranslate2) and LLM proofreading on a GPU machine, for Viska Desktop and the
 Viska Voice Android app. It speaks the Viska host protocol
-(`viska-desktop/docs/HOST_PROTOCOL.md`, vendored as `docs/HOST_PROTOCOL.md`), so existing clients
-work unchanged. It grew out of `viska-voice/server` (viska_remote 0.1.0) and has no dependency on
-the Viska Desktop package.
+(`docs/HOST_PROTOCOL.md` in the Viska repository, vendored here as `docs/HOST_PROTOCOL.md`), so
+existing clients work unchanged. It has no dependency on the Viska Desktop package.
 
-Target: weeks of unattended uptime. The reference deployment is a Proxmox VM with an RTX 3090
-(passthrough). NVIDIA comes first; AMD/ROCm is experimental.
-
-All decisions below are final unless marked *open*.
+Target: weeks of unattended uptime. The reference deployment is a Linux machine with an NVIDIA RTX
+GPU. NVIDIA comes first; AMD/ROCm is experimental.
 
 ## 1. Non-goals
 - No admin endpoints over the network. Administration is CLI plus config file over SSH.
@@ -39,8 +36,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.3.2** (to tell it apart
-  from viska_remote 0.1.x). Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
+- Python package `viska_server`, distribution `viska-server`, version **0.4.4**. Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
   - extra `cuda`: `nvidia-cublas-cu12`, `nvidia-cudnn-cu12==9.*`, `nvidia-ml-py`
@@ -68,7 +64,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.3.2","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.4","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -137,7 +133,7 @@ host = "127.0.0.1"           # Caddy / tailscale serve forward to this
 port = 8765
 public_url = ""              # shown by `viska-server pair`; set by the installer
 max_sessions = 4
-progressive = false          # allow "transcribe while speaking" for clients that ask for it
+progressive = true           # allow "transcribe while speaking" for clients that ask for it
 
 # Optional: HTTPS on the local network with a pinned self-signed certificate (§14).
 # The table is absent unless `viska-server lan enable` (or the installer's `lan`) wrote it.
@@ -258,7 +254,7 @@ Inference is serialized: **one inference at a time per GPU** on a dedicated sing
 - On a fatal error: log CRITICAL `gpu_fatal`, stop the watchdog pings, and `os._exit(70)`. systemd restarts the service.
 - **CUDA out of memory:** evict everything except M, retry once, then return `not_ready`.
 
-## 7. Progressive transcription (off by default)
+## 7. Progressive transcription (on by default)
 
 Progressive transcription is granted only when `[server] progressive = true` and the client sends `"progressive": true` in `start`.
 
@@ -402,7 +398,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
   6. Write config.toml from the template **only if it is absent**, using the chosen values. Write secrets.env only if it is absent:
      - generate the token with `openssl rand -base64 48 | tr -d '\n/+='`, cut to 48 characters
      - if the provider is ollama_cloud and the run is interactive, ask for the Ollama key without echo
-  7. **Migrate from viska-remote:**
+  7. **Migrate from the older viska-remote (if present):**
      - If `/etc/viska-remote/env` exists, import `VISKA_REMOTE_TOKEN` → `VISKA_SERVER_TOKEN` (so paired phones keep working) and `OLLAMA_API_KEY`.
      - Offer to `systemctl disable --now viska-remote`; with `--yes` this happens automatically, because the port would clash.
   8. Install the units, `daemon-reload`, `viska-server models install <mapped ids>` and `enable --now viska-server`, then wait ≤ 300 s for `/health` ready.

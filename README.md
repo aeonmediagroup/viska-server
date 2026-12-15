@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/viska-server-banner.png" width="820" alt="Viska Server. Your GPU. Your words. Self-hosted speech.">
+</p>
+
 # Viska Server
 
 Viska Server is a standalone speech-to-text and optional proofreading service for **Viska Voice** (Android) and **Viska Desktop**. Whisper inference runs locally using faster-whisper / CTranslate2; proofreading can use Ollama Cloud, local Ollama, or an OpenAI-compatible endpoint. It implements the [Viska host protocol](docs/HOST_PROTOCOL.md); the network API does not expose administrative operations.
@@ -107,6 +111,19 @@ Updates can be `auto`, `notify`, or `off` under `[updates]`; auto installs run i
 
 ## Troubleshooting and migration
 
-Run `viska-server doctor`, `sudo viska-server config check`, and `journalctl -u viska-server -f`; check `nvidia-smi`, ffmpeg, available VRAM and `viska-server models list`. The health endpoint reports readiness, device and cached proofreading availability without calling external services. On ROCm, CTranslate2 internally uses the `cuda` device label, but the service reports `rocm`. Migrating from viska-remote: the installer imports `VISKA_REMOTE_TOKEN` and `OLLAMA_API_KEY` from `/etc/viska-remote/env` so previously paired phones keep working, disables the old port-conflicting service and installs Viska Server as a separate package. Review mapped model IDs, install the new verified CT2 models and retain the old service files until confirmed working.
+Run `viska-server doctor`, `sudo viska-server config check`, and `journalctl -u viska-server -f`; check `nvidia-smi`, ffmpeg, available VRAM and `viska-server models list`. The health endpoint reports readiness, device and cached proofreading availability without calling external services. On ROCm, CTranslate2 internally uses the `cuda` device label, but the service reports `rocm`. Migrating from the older viska-remote: see `docs/SPEC.md`.
+
+## The Viska family
+
+| Project | What it is |
+|---|---|
+| [Viska](https://github.com/aeonmediagroup/viska) | Private dictation for macOS, Windows and Linux |
+| [Viska Voice](https://github.com/aeonmediagroup/viska-voice) | Voice input for Android |
+| **Viska Server** (this repository) | Speech-to-text and proofreading service for a Linux GPU machine |
+| [Viska Brev](https://github.com/aeonmediagroup/viska-brev) | Thunderbird extension that proofreads email drafts |
+
+Website and downloads: [getviska.app](https://getviska.app/).
+
+## License
 
 GPL-3.0-or-later; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

@@ -1,7 +1,11 @@
 #!/bin/sh
+# Copies the shared files (prompts, hallucination list, model catalog, host protocol,
+# diarization code) from a Viska Desktop checkout into viska_server/vendor.
+# Run it from a checkout where the Viska repository is cloned beside this one as
+# `../desktop`, or point VISKA_DESKTOP_DIR at it.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-desktop="$repo/../desktop"
+desktop="${VISKA_DESKTOP_DIR:-$repo/../desktop}"
 vendor="$repo/viska_server/vendor"
 mkdir -p "$vendor/prompts"
 for lang in sv en; do cp "$desktop/src/viska/core/proofread/prompts/$lang.json" "$vendor/prompts/$lang.json"; done
