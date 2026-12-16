@@ -95,7 +95,7 @@ jobs:
       - name: Check the release layout
         # Installs the wheel the way install.sh and the updater do and runs the wrapper.
         run: sh scripts/ci-release-layout.sh dist/viska_server-*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel
           path: dist/*.whl
