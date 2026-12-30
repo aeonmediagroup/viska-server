@@ -363,6 +363,60 @@ def test_cli_config_set_preserves_comments(tmp_path, monkeypatch, capsys):
     assert Settings.load().server["port"] == 9876
 
 
+
+@pytest.fixture
+def cli_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("VISKA_SERVER_ROOT", str(tmp_path))
+    directory = tmp_path / "etc/viska-server"
+    directory.mkdir(parents=True)
+    (directory / "secrets.env").write_text(f"VISKA_SERVER_TOKEN={TOKEN}\n")
+    config = directory / "config.toml"
+    config.write_text('schema = 1\n[server]\nport = 8765\n[languages]\nsv = "kb-whisper-medium-ct2"\n')
+    return config
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["models", "install", "no-such-model"], "no-such-model"),
+    (["models", "use", "sv", "no-such-model"], "no-such-model"),
+    (["models", "install"], "model ID"),
+    (["config", "get", "nope"], "SECTION.KEY"),
+    (["config", "get", "server.nope"], "server.nope"),
+    (["config", "get", "nope.port"], "nope.port"),
+    (["config", "set", "server.progresive", "false"], "server.progresive"),
+    (["config", "set", "server.lan.nope", "true"], "server.lan.nope"),
+])
+def test_cli_invalid_configuration_or_model_arguments(cli_config, capsys, args, expected):
+    from viska_server.cli import main
+
+    before = cli_config.read_bytes()
+    assert main(args) != 0
+    captured = capsys.readouterr()
+    assert expected in captured.err
+    assert len(captured.err.splitlines()) == 1
+    assert not captured.out
+    if args[0] == "models":
+        assert "viska-server models list" in captured.err
+    assert cli_config.read_bytes() == before
+
+
+def test_cli_config_accepts_language_and_lan_keys(cli_config, capsys):
+    from viska_server.cli import main
+
+    assert main(["config", "set", "languages.fr", "whisper-medium-en-ct2"]) == 0
+    assert Settings.load().languages["fr"] == "whisper-medium-en-ct2"
+    assert main(["config", "set", "server.lan.port", "9876"]) == 0
+    assert Settings.load().lan["port"] == 9876
+    capsys.readouterr()
+    assert main(["config", "get", "server.lan.port"]) == 0
+    assert capsys.readouterr().out.strip() == "9876"
+
+
+def test_cli_config_load_retains_unknown_keys(cli_config, caplog):
+    cli_config.write_text("schema = 1\n[server]\nport = 8765\nlegacy = true\n")
+    assert Settings.load().server["legacy"] is True
+    assert "unknown_config_key" in caplog.text
+
+
 def test_cli_prompt_edit_and_token_rotate(tmp_path, monkeypatch):
     from viska_server.cli import main
     monkeypatch.setenv("VISKA_SERVER_ROOT", str(tmp_path))

@@ -49,12 +49,36 @@ def restart_service() -> None:
         subprocess.run(["systemctl", "restart", "viska-server"], check=True)
 
 
+def config_get(key: str) -> object:
+    section, sep, field = key.partition(".")
+    if not sep or not section or not field:
+        raise ValueError("Expected SECTION.KEY")
+    doc = tomlkit.parse(root_path(CONFIG).read_text(encoding="utf-8"))
+    try:
+        if section == "server" and field.startswith("lan."):
+            return doc[section]["lan"][field.removeprefix("lan.")]
+        return doc[section][field]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Unknown config key: {key}") from exc
+
+
 def config_set(key: str, value: str) -> None:
     root_required()
     section, sep, field = key.partition(".")
-    if not sep or not field:
+    if not sep or not section or not field:
         raise ValueError("Expected SECTION.KEY")
     nested = field.split(".") if section == "server" and field.startswith("lan.") else None
+    defaults = Settings()
+    sections = {
+        "server": defaults.server, "languages": defaults.languages, "memory": defaults.memory,
+        "device": defaults.device_config, "proofread": defaults.proofread,
+        "limits": defaults.limits, "meetings": defaults.meetings, "updates": defaults.updates,
+    }
+    if nested is not None:
+        if len(nested) != 2 or nested[1] not in defaults.lan:
+            raise ValueError(f"Unknown config key: {key}")
+    elif section not in sections or (section != "languages" and field not in sections[section]):
+        raise ValueError(f"Unknown config key: {key}")
     path = root_path(CONFIG)
     doc = tomlkit.parse(path.read_text(encoding="utf-8"))
     if section not in doc:
@@ -72,8 +96,6 @@ def config_set(key: str, value: str) -> None:
         except ValueError:
             pass
     if nested is not None:
-        if len(nested) != 2:
-            raise ValueError("Expected server.lan.KEY")
         _lan_table(doc)[nested[1]] = parsed
     else:
         doc[section][field] = parsed
@@ -464,8 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             elif action == "show":
                 print(root_path(CONFIG).read_text())
             elif action == "get" and len(arguments) == 1:
-                section, key = arguments[0].split(".", 1)
-                print(tomlkit.parse(root_path(CONFIG).read_text())[section][key])
+                print(config_get(arguments[0]))
             elif action == "set" and len(arguments) == 2:
                 config_set(*arguments)
             elif action == "edit":
@@ -490,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
                 for model_id, spec in catalog().items():
                     print(f"{model_id}\t{sum(f['size_bytes'] for f in spec['files']) // 1048576}MB\t{'installed' if installed(model_id) else 'missing'}\t{'home' if model_id == settings.memory['home_model'] else ''}")
             elif action == "install":
+                if not arguments:
+                    raise ValueError("Expected at least one model ID. Run viska-server models list.")
                 root_required()
                 for model_id in arguments:
                     install(model_id)

@@ -4,6 +4,9 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+### Fixed
+- Invalid model IDs, missing install arguments and unknown configuration keys now report clear CLI errors without writing misspelled settings. Nested `server.lan` keys can be read with `config get`.
+
 ## [0.4.7] - 2026-12-28
 
 ### Changed

@@ -41,7 +41,9 @@ def verify(model_id: str) -> bool:
 
 
 def install(model_id: str) -> Path:
-    spec = catalog()[model_id]
+    spec = catalog().get(model_id)
+    if spec is None:
+        raise ValueError(f"Unknown model ID {model_id!r}. Run viska-server models list.")
     target = model_path(model_id)
     if verify(model_id):
         return target
